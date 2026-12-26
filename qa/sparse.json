@@ -1,0 +1,125 @@
+{
+  "target": "sparse",
+  "batch": "intake-final",
+  "schema": "tessera.qa.sparse.v1",
+  "measuredAt": "2026-12-26",
+  "runtime": {
+    "node": "v24.21.0",
+    "platform": "linux-x64"
+  },
+  "method": {
+    "service": "real createIntakeService + runIntakeSession + memory intake-state backend + createProcessIsolationRunner + inspection child (src transpiled with node:module stripTypeScriptTypes into test/scratch); persistence/jcs, persistence/operations (absent on this trunk) and projection/publication/release are replaced by recorders in test/support/intake-sparse.mjs",
+    "input": "one directory per size holding model.bin: a sparse file with the 16-byte marker TESSERA-SPARSE-1 at offset 0 and at size-16, a hole in between (allocatedBytes shows the on-disk footprint)",
+    "heapCap": "limits.heap = {baseMs: 64 MiB, bytesPerMs: 1, maxMs: 64 MiB}; planInspectionBudgets gives heapBytes = 64 MiB (PROCESS_HARD_CAPS.minHeapBytes) at every size",
+    "childMemory": "test-only wrapper around the real child runInspection samples process.memoryUsage() every 5 ms and on every event inside the child; peaks leave the child as one extra finding of kind qa-sparse-memory on the file event; exists only in the test overlay",
+    "parentMemory": "process.memoryUsage().rss of the test process sampled every 25 ms during service.start, reported separately from child figures",
+    "hashes": "service sha256 compared with (a) a hash constructed from marker+zeros+marker without reading the file and (b) an independent fs.createReadStream SHA-256 over the file",
+    "progress": "service.status polled every 25 ms during the 1 GiB run",
+    "mutations": "real runner wrapped; at the first progress event mid-file the 256 MiB file is overwritten (16 bytes at size-64MiB), replaced (rename of a new file over it) or truncated (to half); disposition must be rejected with intake/input-changed",
+    "extrapolation": "none: only the sizes listed were measured; no TiB figure is a measurement"
+  },
+  "heapCapBytes": 67108864,
+  "bounds": {
+    "childHeapUsedMax": 25165824,
+    "childExternalMax": 50331648,
+    "childHeapUsedGrowthMax": 4194304,
+    "childExternalGrowthMax": 8388608,
+    "parentRssGrowthMax": 134217728,
+    "rationale": "The child reads in maxReadChunkBytes (1 MiB) chunks and awaits each event, so live data is a few chunks plus pipe frames and the module bundle. heapUsed observed ~7 MiB: 24 MiB leaves headroom yet is far below the 64 MiB cap and 1/40 of the 1 GiB input. external/arrayBuffers observed ~25 MiB (read buffers, hash and stream internals): 48 MiB. Flatness: largest-size peak minus smallest-size peak at most 4 MiB heap / 8 MiB external across a 16x size increase. Parent never reads the input: RSS growth during a run at most 128 MiB."
+  },
+  "runs": [
+    {
+      "bytes": 67108864,
+      "allocatedBytes": 8192,
+      "ms": 384,
+      "sha256": "e66b267ed36cda79f6a73806ef5926674ae519a358868fd98d1538645dffa1be",
+      "independentStreamSha256": "e66b267ed36cda79f6a73806ef5926674ae519a358868fd98d1538645dffa1be",
+      "child": {
+        "heapUsedPeak": 6956608,
+        "heapTotalPeak": 11313152,
+        "externalPeak": 25601286,
+        "arrayBuffersPeak": 23282735,
+        "rssPeak": 78028800,
+        "samples": 38
+      },
+      "parent": {
+        "rssStart": 104484864,
+        "rssPeak": 106582016,
+        "rssGrowth": 2097152
+      }
+    },
+    {
+      "bytes": 268435456,
+      "allocatedBytes": 8192,
+      "ms": 752,
+      "sha256": "c218de52f6f41a98c8150185d94b8154c1811bdf1284b83248f607fd981f46db",
+      "independentStreamSha256": "c218de52f6f41a98c8150185d94b8154c1811bdf1284b83248f607fd981f46db",
+      "child": {
+        "heapUsedPeak": 7167152,
+        "heapTotalPeak": 11575296,
+        "externalPeak": 25601286,
+        "arrayBuffersPeak": 23282735,
+        "rssPeak": 78065664,
+        "samples": 99
+      },
+      "parent": {
+        "rssStart": 144986112,
+        "rssPeak": 145248256,
+        "rssGrowth": 262144
+      }
+    },
+    {
+      "bytes": 1073741824,
+      "allocatedBytes": 8192,
+      "ms": 2623,
+      "sha256": "652a18b483c25eed424b494d25fe5d31cfea7dd1c1eca4e89c3e62fbdaf39424",
+      "independentStreamSha256": "652a18b483c25eed424b494d25fe5d31cfea7dd1c1eca4e89c3e62fbdaf39424",
+      "child": {
+        "heapUsedPeak": 6823376,
+        "heapTotalPeak": 11313152,
+        "externalPeak": 25601286,
+        "arrayBuffersPeak": 23282735,
+        "rssPeak": 78946304,
+        "samples": 378
+      },
+      "parent": {
+        "rssStart": 200228864,
+        "rssPeak": 200228864,
+        "rssGrowth": 0
+      }
+    }
+  ],
+  "progress": {
+    "polls": 98,
+    "distinctBytesDone": [
+      0,
+      470810624,
+      895483904
+    ],
+    "bytesTotal": 1073741824
+  },
+  "mutations": [
+    {
+      "mutation": "overwrite",
+      "bytes": 268435456,
+      "mutatedAtBytesRead": 83886080,
+      "outcome": "rejected",
+      "reasonCode": "intake/input-changed"
+    },
+    {
+      "mutation": "replacement",
+      "bytes": 268435456,
+      "mutatedAtBytesRead": 83886080,
+      "outcome": "rejected",
+      "reasonCode": "intake/input-changed"
+    },
+    {
+      "mutation": "truncation",
+      "bytes": 268435456,
+      "mutatedAtBytesRead": 99614720,
+      "outcome": "rejected",
+      "reasonCode": "intake/input-changed"
+    }
+  ],
+  "result": "pass: 4 tests, 0 failures; heap and external peaks flat across 64 MiB, 256 MiB, 1 GiB"
+}

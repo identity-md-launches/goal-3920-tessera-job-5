@@ -1,0 +1,176 @@
+// Streaming proof for large models (Job 5, target "sparse").
+//
+// Drives the real intake service, session, intake-state backend, process
+// runner and inspection child (see test/support/intake-sparse.mjs for the
+// overlay and the five replaced modules) over sparse files of increasing size
+// up to 1 GiB, with the child's V8 heap fixed at the 64 MiB hard minimum.
+// Peak child heapUsed and external memory are measured inside the child by
+// test-only instrumentation; parent RSS is sampled separately in this process.
+// Everything is created under test/scratch and removed afterwards.
+//
+// Set TESSERA_SPARSE_EVIDENCE=<file> to have the measurements written as JSON.
+import assert from "node:assert/strict";
+import { mkdirSync, openSync, closeSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from "node:fs";
+import path from "node:path";
+import { after, before, test } from "node:test";
+import {
+  GiB, MARKER, MiB, buildOverlay, createStore, expectedSparseSha256, probeOf, removeTree, streamSha256, writeSparse,
+} from "./support/intake-sparse.mjs";
+
+export const SIZES = [64 * MiB, 256 * MiB, 1 * GiB];
+export const HEAP_CAP_BYTES = 64 * MiB;
+// Bounds, justified in qa/sparse.json: the child streams in maxReadChunkBytes
+// (1 MiB) chunks, so nothing it holds may scale with file size.
+export const BOUNDS = Object.freeze({
+  childHeapUsedMax: 24 * MiB, // well under the 64 MiB cap; observed about 7 MiB
+  childExternalMax: 48 * MiB, // read buffers + pipe frames; observed about 25 MiB
+  childHeapUsedGrowthMax: 4 * MiB, // largest minus smallest size
+  childExternalGrowthMax: 8 * MiB,
+  parentRssGrowthMax: 128 * MiB, // parent never reads the input; RSS must not track it
+});
+
+let overlay, service, runner, limits, inputs, projections;
+const actor = { id: "worker" };
+const capability = { id: "run", actorId: actor.id, actions: ["intake.run"], recordTypes: "*" };
+const evidence = { runs: [], mutations: [], progress: null };
+let refs = 0;
+
+before(async () => {
+  overlay = buildOverlay();
+  const { createIntakeService } = await overlay.load("intake/service.js");
+  const { createAuthorizer } = await overlay.load("persistence/authz.js");
+  const { DEFAULT_INTAKE_LIMITS } = await overlay.load("intake/policy.js");
+  const proc = await overlay.load("intake/process.js");
+  const state = await overlay.load("persistence/intake-state.js");
+  // Fixed tight heap: base = max = 64 MiB whatever the size.
+  limits = Object.freeze({ ...DEFAULT_INTAKE_LIMITS, heap: Object.freeze({ baseMs: HEAP_CAP_BYTES, bytesPerMs: 1n, maxMs: HEAP_CAP_BYTES }) });
+  for (const size of SIZES) {
+    const plan = proc.planInspectionBudgets(limits, proc.defaultInspectionBudgets(limits), { totalBytes: BigInt(size) });
+    assert.equal(plan.heapBytes, BigInt(HEAP_CAP_BYTES), "the child heap is the same tight cap at every size");
+  }
+  const real = proc.createProcessIsolationRunner();
+  runner = { hook: null, run: (job, onEvent) => real.run(job, async (event) => {
+    await onEvent(event);
+    if (runner.hook) await runner.hook(event, job);
+  }) };
+  globalThis.__sparse = { projections: [] };
+  projections = globalThis.__sparse.projections;
+  service = createIntakeService({
+    store: createStore(state), authorizer: createAuthorizer([capability]), clock: () => new Date().toISOString(),
+    scannerVersion: "scanner-sparse-1", owner: "worker-sparse", limits, runner,
+  });
+  inputs = path.join(overlay.base, "inputs");
+  mkdirSync(inputs);
+});
+
+after(() => {
+  if (process.env.TESSERA_SPARSE_EVIDENCE) writeFileSync(process.env.TESSERA_SPARSE_EVIDENCE, JSON.stringify(evidence, null, 2));
+  if (overlay) removeTree(overlay.base);
+});
+
+async function intake(dir, size, poll) {
+  const operationRef = `op-sparse-${++refs}`;
+  const before = projections.length;
+  let rssPeak = process.memoryUsage().rss;
+  const rssStart = rssPeak;
+  const statuses = [];
+  const timer = setInterval(async () => {
+    rssPeak = Math.max(rssPeak, process.memoryUsage().rss);
+    if (!poll) return;
+    const status = await service.status(actor, capability, {
+      operationRef, path: dir, scannerVersion: "scanner-sparse-1", policyDigest: service.__digest ?? poll.digest, totalBytes: BigInt(size),
+    });
+    if (status.status === "active") for (const f of status.files) statuses.push({ ...f });
+  }, 25);
+  const started = Date.now();
+  let result;
+  try {
+    result = await service.start(actor, capability, { operationRef, path: dir, kind: "directory", totalBytes: BigInt(size) });
+  } finally { clearInterval(timer); }
+  rssPeak = Math.max(rssPeak, process.memoryUsage().rss);
+  assert.equal(result.status, "succeeded", JSON.stringify(result, (_k, v) => (typeof v === "bigint" ? `${v}` : v)));
+  assert.equal(projections.length, before + 1);
+  return { result, projection: projections.at(-1), ms: Date.now() - started, rssStart, rssPeak, statuses };
+}
+
+test("heap and external memory stay flat as sparse files grow to 1 GiB, and hashes match two independent computations", async () => {
+  const { intakePolicyDigest } = await overlay.load("intake/service.js");
+  const digest = intakePolicyDigest(limits);
+  for (const size of SIZES) {
+    const dir = path.join(inputs, `flat-${size}`);
+    mkdirSync(dir);
+    const file = path.join(dir, "model.bin");
+    const st = writeSparse(file, size);
+    assert.equal(Number(st.size), size);
+    const run = await intake(dir, size, size === SIZES.at(-1) ? { digest } : null);
+    assert.equal(run.result.profile, "process");
+    assert.equal(run.projection.outcome, "observed");
+    const [observed] = run.projection.files;
+    assert.equal(observed.path, "model.bin");
+    assert.equal(observed.size, size);
+    const expected = expectedSparseSha256(size);
+    const streamed = await streamSha256(file);
+    assert.equal(streamed, expected, "independent stream hash equals the constructed hash");
+    assert.equal(observed.sha256, expected, "service hash equals both independent hashes");
+    const probe = probeOf(observed);
+    assert.ok(probe && probe.samples > 0, "child memory was sampled");
+    const allocated = Number(statSync(file, { bigint: true }).blocks) * 512;
+    evidence.runs.push({
+      bytes: size, allocatedBytes: allocated, ms: run.ms, sha256: observed.sha256, independentStreamSha256: streamed,
+      child: { heapUsedPeak: probe.heapUsed, heapTotalPeak: probe.heapTotal, externalPeak: probe.external,
+        arrayBuffersPeak: probe.arrayBuffers, rssPeak: probe.rss, samples: probe.samples },
+      parent: { rssStart: run.rssStart, rssPeak: run.rssPeak, rssGrowth: run.rssPeak - run.rssStart },
+    });
+    assert.ok(probe.heapUsed <= BOUNDS.childHeapUsedMax, `child heapUsed ${probe.heapUsed} at ${size}`);
+    assert.ok(probe.external <= BOUNDS.childExternalMax, `child external ${probe.external} at ${size}`);
+    assert.ok(probe.heapTotal <= HEAP_CAP_BYTES, "heap stays inside the cap");
+    assert.ok(run.rssPeak - run.rssStart <= BOUNDS.parentRssGrowthMax, `parent RSS growth ${run.rssPeak - run.rssStart}`);
+    if (size === SIZES.at(-1)) {
+      const rows = run.statuses.filter((s) => s.path === "model.bin");
+      evidence.progress = { polls: rows.length, distinctBytesDone: [...new Set(rows.map((r) => r.bytesDone))], bytesTotal: rows[0]?.bytesTotal ?? null };
+      assert.ok(rows.length > 0, "operation status reported per-file progress while running");
+      for (const row of rows) assert.equal(row.bytesTotal, size);
+      for (let i = 1; i < rows.length; i++) assert.ok(rows[i].bytesDone >= rows[i - 1].bytesDone, "progress never goes back");
+      assert.ok(rows.some((r) => r.bytesDone > 0 && r.bytesDone < size), "progress was observed mid-file");
+    }
+  }
+  const [first, last] = [evidence.runs[0].child, evidence.runs.at(-1).child];
+  assert.ok(last.heapUsedPeak - first.heapUsedPeak <= BOUNDS.childHeapUsedGrowthMax, "heapUsed is flat");
+  assert.ok(last.externalPeak - first.externalPeak <= BOUNDS.childExternalGrowthMax, "external is flat");
+});
+
+const MUTATIONS = {
+  overwrite(file, size) {
+    const fd = openSync(file, "r+");
+    try { writeSync(fd, MARKER, 0, MARKER.length, size - 64 * MiB); } finally { closeSync(fd); }
+  },
+  replacement(file, size) {
+    const other = `${file}.next`;
+    writeSparse(other, size);
+    renameSync(other, file);
+  },
+  truncation(file, size) { truncateSync(file, size / 2); },
+};
+
+for (const [name, mutate] of Object.entries(MUTATIONS)) {
+  test(`a file changed mid-read by ${name} is rejected as intake/input-changed`, async () => {
+    const size = 256 * MiB;
+    const dir = path.join(inputs, `mut-${name}`);
+    mkdirSync(dir);
+    const file = path.join(dir, "model.bin");
+    writeSparse(file, size);
+    let at = null;
+    runner.hook = (event) => {
+      if (at === null && event.type === "progress" && event.bytesRead > 0 && event.bytesRead < size) {
+        at = event.bytesRead;
+        mutate(file, size);
+      }
+    };
+    let run;
+    try { run = await intake(dir, size, null); } finally { runner.hook = null; }
+    assert.ok(at !== null, "the mutation happened while the file was being read");
+    assert.equal(run.projection.outcome, "rejected");
+    assert.equal(run.projection.reasonCode, "intake/input-changed");
+    evidence.mutations.push({ mutation: name, bytes: size, mutatedAtBytesRead: at, outcome: run.projection.outcome, reasonCode: run.projection.reasonCode });
+  });
+}
