@@ -1,0 +1,64 @@
+{
+  "parent": "86e7ba12c6bd4057a53b194c7a877e80388a013b",
+  "parentTree": "87f89ed261525a1aa09eb04481d973a49747c42a",
+  "commit": "41a02ec5fda9b0248a7d3d2904387fc5bb0bc505",
+  "tree": "1c739cfa7678280ffb2637073f88ca61cb54e3c8",
+  "bundleSha256": "4ae9677c276903bd35ef4cb8a62ec81cdfc33ac205373e8cb3bf374ea3a0da69",
+  "launcherSha256": "b975b1878d908724a8cded72756e7e8d2428689015b7929eedaaab0bce3a735b",
+  "intakeSuites": {
+    "test/intake-adapters.test.mjs": "2e46e2680422d15c7ade7a39fdac0859e09583c9eca60dab684360613c589ff5",
+    "test/intake-private.test.mjs": "740e15284818563358162760febb22b4cc209460a8159b3583b1aef3af9616da",
+    "test/intake-privacy.test.mjs": "4956bd6e5fb80bdb8095d8242af4d5ccb25ab2becb6c0b568549d6518853bed7"
+  },
+  "verification": "GitHub codeload tar marker and git write-tree matched parent IDs. Both SHA256SUMS entries passed. Overlay tree matched HEAD after git index-pack --stdin --fix-thin and detached checkout of bundled commit.",
+  "source": "https://github.com/theseus-rs/postgresql-binaries/releases/download/17.12.0/postgresql-17.12.0-x86_64-unknown-linux-gnu.tar.gz",
+  "sha256": "af316b6e42266ec0a153bdc9194e0b1b5f12c9ce4f0b13d9a96dfca77d9aaecc",
+  "node": "24.21.0",
+  "npm": "11.19.0",
+  "install": "npm run install:offline",
+  "installExit": 0,
+  "cluster": "Fresh initdb, UTF8, C locale, SCRAM-SHA-256, TCP 127.0.0.1 only, Unix sockets disabled. TESSERA_PG_URL scoped to test command.",
+  "query": "SHOW server_version",
+  "server_version": "17.12",
+  "command": "npm run test:postgres",
+  "exit": 0,
+  "tests": 139,
+  "pass": 139,
+  "fail": 0,
+  "cancelled": 0,
+  "skipped": 0,
+  "todo": 0,
+  "counts": {
+    "live": 87,
+    "pglite": 26,
+    "memory": 25,
+    "independent": 1,
+    "legacyLive": 66
+  },
+  "accounting": "legacyLive is included in live and covers test/postgres. Each adapter ran 10 private cases, the service parent and nine children, and one privacy case. Five additional PGlite restart/migration/rollback cases, four memory-only cases and one independent API check.",
+  "failures": [],
+  "cleanup": {
+    "query": "SELECT nspname FROM pg_namespace ORDER BY 1",
+    "before": [
+      "information_schema",
+      "pg_catalog",
+      "pg_toast",
+      "public"
+    ],
+    "after": [
+      "information_schema",
+      "pg_catalog",
+      "pg_toast",
+      "public"
+    ],
+    "stop": "pg_ctl -m fast -w stop",
+    "stopExit": 0
+  },
+  "focused": {
+    "command": "node --test test/intake-projection.test.mjs test/intake-records.test.mjs",
+    "exit": 0,
+    "passCount": 24,
+    "skipped": 0,
+    "fail": 0
+  }
+}
