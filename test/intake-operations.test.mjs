@@ -16,7 +16,9 @@ import {
 } from "../dist/persistence/intake-state.js";
 import { canonicalBytes, canonicalDigest } from "../dist/persistence/jcs.js";
 import { createMemoryStore } from "../dist/persistence/memory-store.js";
-import { applyIntakeCreate, createOperations, requestDigest, verifyOperationReceipt } from "../dist/persistence/operations.js";
+import {
+  applyIntakeCreate, createOperations, requestDigest, verifyIntakeOperation, verifyOperationReceipt,
+} from "../dist/persistence/operations.js";
 import { openPostgresStore } from "../dist/persistence/postgres/index.js";
 import { dump } from "./support/persistence/conformance.mjs";
 import { openPglite } from "./support/persistence/pglite.mjs";
@@ -110,7 +112,31 @@ function suite(name, open) {
   it("the internal ports are absent from the public API", async () => {
     assert.equal(Object.hasOwn(publicApi, "applyIntakeCreate"), false);
     assert.equal(Object.hasOwn(publicApi, "verifyOperationReceipt"), false);
+    assert.equal(Object.hasOwn(publicApi, "verifyIntakeOperation"), false);
   });
+
+  it("a status/replay check denies by default, requires a fresh grant and rejects a digest or identity collision", async store => {
+    const input = request();
+    await store.transact(tx => applyIntakeCreate(tx, input, authorization().options));
+    const base = {
+      actor, capability, action: "intake.run", operationRef: input.operationRef,
+      requestDigest: requestDigest(actor.id, input), clock: () => NOW,
+    };
+    await store.read(async reader => {
+      await assert.rejects(verifyIntakeOperation(reader, {
+        ...base, authorizer: { authorize: () => ({ allowed: false, reason: "action-not-granted", message: MARKER }) },
+      }), fails("denied"));
+      const { authorize } = authorization().options.authorizer;
+      assert.deepEqual(await verifyIntakeOperation(reader, { ...base, authorizer: { authorize } }),
+        await verifyOperationReceipt(reader, await reader.operation(input.operationRef)));
+      await assert.rejects(verifyIntakeOperation(reader, { ...base, authorizer: { authorize }, requestDigest: "0".repeat(64) }),
+        fails("operation-ref-reused"));
+      await assert.rejects(verifyIntakeOperation(reader, {
+        ...base, authorizer: { authorize: req => ({ ...authorize(req), actorId: "another-worker" }) },
+      }), fails("operation-ref-reused"));
+      assert.equal(await verifyIntakeOperation(reader, { ...base, operationRef: "never-claimed", authorizer: { authorize } }), null);
+    });
+  }, needs("intake.run"));
 
   it("generic create and revise deny both exact reserved names before authorization or storage", async store => {
     let accessed = 0;

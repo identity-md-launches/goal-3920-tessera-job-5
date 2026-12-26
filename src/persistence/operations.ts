@@ -1,6 +1,7 @@
 import { DEFAULT_WORK_LIMIT, validateCanonicalRecord } from "../contracts/canonical/index.js";
+import { authorizeIntakeAction, authorizedIntakeReplay, isIntakeAction, type IntakeAction } from "../intake/identity.js";
 import {
-  ACTOR_ID_PATTERN, CAPABILITY_ACTIONS, CAPABILITY_ID_PATTERN,
+  ACTOR_ID_PATTERN, CAPABILITY_ID_PATTERN,
   EVIDENCE_REF_MAX_LENGTH, EVIDENCE_REF_PATTERN, HISTORY_EVENT_TYPE, MAX_PAGE,
   OPERATION_ACTION, OPERATION_REF_PATTERN, OPERATION_TYPES, PersistenceError,
   previousRevisionOf, subjectIdOf,
@@ -187,7 +188,7 @@ export interface IntakeCreateOptions {
   readonly authorizer: OperationsOptions["authorizer"];
   readonly actor: unknown;
   readonly capability: unknown;
-  readonly action: "intake.run" | "intake.release";
+  readonly action: IntakeAction;
   /** Identity captured from the service's earlier authenticated decision. */
   readonly identity: Pick<OperationReceipt, "actorId" | "capabilityId">;
   readonly clock?: OperationsOptions["clock"];
@@ -220,13 +221,7 @@ export async function applyIntakeCreate(tx: StoreTransaction, input: unknown,
   try {
     const { action, actor, capability, authorizer, identity, clock = () => new Date().toISOString(),
       workLimit = DEFAULT_WORK_LIMIT } = options;
-    if (action !== "intake.run" && action !== "intake.release") {
-      throw new PersistenceError("denied", "Intake action denied");
-    }
-    // Finding the value preserves the registry's CapabilityAction type without
-    // pretending the action exists before its owning component registers it.
-    const registered = CAPABILITY_ACTIONS.find((name: string) => name === action);
-    if (registered === undefined) throw new PersistenceError("denied", "Intake action denied");
+    if (!isIntakeAction(action)) throw new PersistenceError("denied", "Intake action denied");
     const limits = resolveLimits(options.limits);
     if (!Number.isSafeInteger(workLimit) || workLimit < 1) invalid("Invalid validation work limit");
     const ref = reference(input);
@@ -239,9 +234,11 @@ export async function applyIntakeCreate(tx: StoreTransaction, input: unknown,
       || typeof capabilityId !== "string" || !CAPABILITY_ID_PATTERN.test(capabilityId)) {
       throw new PersistenceError("denied", "Intake identity denied");
     }
+    // Shared with every replay/status check on this action: no records grant is
+    // ever substituted for a missing or unregistered intake.run/intake.release.
     const at = clock();
-    const current = authorizer.authorize({ actor, capability, action: registered, targets: [], at });
-    if (!current.allowed || current.actorId !== actorId || current.capabilityId !== capabilityId) {
+    const current = authorizeIntakeAction(authorizer, actor, capability, action, at);
+    if (current.actorId !== actorId || current.capabilityId !== capabilityId) {
       throw new PersistenceError("denied", "Intake identity denied");
     }
     const entry = await tx.operation(ref);
@@ -262,6 +259,37 @@ export async function applyIntakeCreate(tx: StoreTransaction, input: unknown,
 export async function verifyOperationReceipt(reader: StoreReader, entry: LedgerEntry): Promise<OperationReceipt> {
   try {
     return await verified(reader, entry);
+  } catch (cause) {
+    throw intakeFailure(cause);
+  }
+}
+
+/** Internal service port for a status or replay check of one intake.run/intake.release operation. */
+export interface IntakeReplayOptions {
+  readonly authorizer: OperationsOptions["authorizer"];
+  readonly actor: unknown;
+  readonly capability: unknown;
+  readonly action: IntakeAction;
+  readonly operationRef: string;
+  /** The requestDigest the caller's canonical bounded request computes; see src/intake/identity.ts. */
+  readonly requestDigest: string;
+  readonly clock?: OperationsOptions["clock"];
+}
+
+/**
+ * A status or replay check of one intake operation reference, on one read
+ * snapshot. Requires a fresh intake.run/intake.release grant first -- the
+ * same gate applyIntakeCreate enforces before work -- then looks up the
+ * ledger entry and, when present, verifies it against `requestDigest`.
+ * Returns null only when nothing has been recorded yet for the reference,
+ * so a caller that lost a COMMIT reply can safely tell "never started" from
+ * "already committed" without retrying a blind write.
+ */
+export async function verifyIntakeOperation(reader: StoreReader, options: IntakeReplayOptions): Promise<OperationReceipt | null> {
+  try {
+    const { authorizer, actor, capability, action, operationRef, requestDigest: digest,
+      clock = () => new Date().toISOString() } = options;
+    return await authorizedIntakeReplay(reader, authorizer, actor, capability, action, clock(), operationRef, digest, verified);
   } catch (cause) {
     throw intakeFailure(cause);
   }
