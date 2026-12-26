@@ -108,6 +108,8 @@ function suite(name, open) {
       await sealIntakeFinding(tx, sealOf("seal-r", T(0)));
       await writeOne(tx);
       assert.equal((await intakeProgress(tx, "op-r")).length, 1);
+      const settled = await settleIntake(tx, { ...claimOf("op-r", "op-r", T(2)), receiptDigest: D("receipt") });
+      assert.equal(settled.receiptDigest, D("receipt"));
       throw new Error("boom");
     }), /boom/);
     assert.deepEqual(await store.read(dump), before);
@@ -140,7 +142,7 @@ function suite(name, open) {
     assert.deepEqual(rows.find((row) => row.path === "a.gguf"),
       { path: "a.gguf", state: "scanned", bytesDone: 2 ** 42, bytesTotal: 2 ** 42, at: T(2) });
     assert.deepEqual(rows.map((row) => D(row.path)), rows.map((row) => D(row.path)).sort());
-    const record = (input) => store.transact((tx) => recordIntakeProgress(tx, { at: T(3), ...input }));
+    const record = (input) => store.transact((tx) => recordIntakeProgress(tx, { ...input, at: T(3) }));
     await assert.rejects(record(progressOf("op-p", edge + "a")), failsWith("limit-exceeded"));
     await assert.rejects(record(progressOf("op-p", "x".repeat(4097))), (error) =>
       failsWith("limit-exceeded")(error) && assert.deepEqual(error.details, { limit: "maxPathBytes", max: 4096 }) === undefined);
@@ -194,6 +196,10 @@ function suite(name, open) {
     await store.transact((tx) => recordIntakeProgress(tx, { ...progressOf("op-k", "w.pkl"), at: T(3) }));
     const settled = await store.transact((tx) => settleIntake(tx, claimOf("op-k", "op-k", T(4))));
     assert.equal(settled.settledAt, T(4));
+    // A legacy settlement cannot be retroactively bound to a supplied receipt.
+    await assert.rejects(store.transact(tx => settleIntake(tx, {
+      ...claimOf("op-k", "op-k", T(5)), receiptDigest: D("late"),
+    })), failsWith("operation-ref-reused"));
     assert.deepEqual(await store.transact((tx) => settleIntake(tx, claimOf("op-k", "op-k", T(9)))), settled);
     assert.deepEqual(await store.read((reader) => intakeProgress(reader, "op-k")), []);
     assert.equal(await lookup({ sha256: D("changed") }), null);
@@ -342,7 +348,7 @@ function suite(name, open) {
 
 const fillWithHelpers = (store) => async (operationRef, n) => {
   await store.transact(async (tx) => {
-    for (let i = 0; i < n; i++) await recordIntakeProgress(tx, { ...progressOf(operationRef, `fill/${i}`), at: T(1) });
+    for (let i = 0; i < n; i++) await recordIntakeProgress(tx, { ...progressOf(operationRef, `fill/${i}`), at: T(2) });
   });
 };
 // Seeding 10,000 rows statement by statement is slow on a database; the limit itself is still crossed through the helper.
@@ -391,9 +397,9 @@ test("memory: the helpers fill the row limit themselves and state is per store",
   const [store, other] = [createMemoryStore(), createMemoryStore()];
   await claim(store, "op-m");
   await fillWithHelpers(store)("op-m", INTAKE_STATE_LIMITS.maxFilesPerClaim);
-  await assert.rejects(store.transact((tx) => recordIntakeProgress(tx, { ...progressOf("op-m", "extra"), at: T(1) })), failsWith("limit-exceeded"));
+  await assert.rejects(store.transact((tx) => recordIntakeProgress(tx, { ...progressOf("op-m", "extra"), at: T(2) })), failsWith("limit-exceeded"));
   // Checkpoints are counted separately from progress.
-  await store.transact((tx) => saveIntakeCheckpoint(tx, { ...checkpointOf("op-m", "extra"), at: T(1) }));
+  await store.transact((tx) => saveIntakeCheckpoint(tx, { ...checkpointOf("op-m", "extra"), at: T(2) }));
   assert.equal(await other.read((reader) => intakeClaim(reader, "op-m")), null);
   assert.equal((await claim(other, "op-m", "different")).outcome, "claimed");
 });

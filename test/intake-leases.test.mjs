@@ -25,7 +25,7 @@ const BASE = Date.UTC(2026, 0, 1);
 const T = (ms) => new Date(BASE + ms).toISOString();
 const D = (text) => sha256Hex(text);
 const TTL = 60_000;
-const HOLD = 86_400_000;
+const HOLD = (36 * 60 + 20) * 60_000;
 
 const dirs = [];
 after(async () => { for (const dir of dirs) await rm(dir, { recursive: true, force: true }); });
@@ -157,7 +157,7 @@ function suite(name, open) {
     await assert.rejects(run(store, "renew", { ...hold("worker-a", 1, 331_999), ttlMs: 300_000 }), failsWith("operation-ref-reused"));
   });
 
-  it("the hold cap ends a lease 24 h after its first acquisition, however often it is renewed", async (store) => {
+  it("the hold cap ends a lease 36 h 20 min after its first acquisition, however often it is renewed", async (store) => {
     await claimRef(store);
     const first = await acq(store, "worker-a", 0, { ttlMs: 300_000 });
     assert.equal(first.lease.expiresAt, T(300_000));
@@ -168,9 +168,63 @@ function suite(name, open) {
     }
     assert.equal(last.expiresAt, T(HOLD));
     await assert.rejects(run(store, "renew", { ...hold("worker-a", 1, HOLD), ttlMs: 300_000 }), failsWith("operation-ref-reused"));
-    const successor = await acq(store, "worker-b", HOLD);
-    assert.equal(successor.takenOver, true);
-    assert.equal(successor.lease.fence, 2);
+    await assert.rejects(acq(store, "worker-b", HOLD), failsWith("operation-ref-reused"));
+  });
+
+  it("the original deadline survives takeover and voluntary release", async (store) => {
+    await claimRef(store);
+    await acq(store, "worker-a", 0);
+    const next = await acq(store, "worker-b", HOLD - 500);
+    assert.equal(next.lease.expiresAt, T(HOLD));
+    assert.equal(await run(store, "relinquish", hold("worker-b", 2, HOLD - 400)), true);
+    assert.equal((await acq(store, "worker-c", HOLD - 300)).lease.expiresAt, T(HOLD));
+    assert.equal((await run(store, "renew", hold("worker-c", 3, HOLD - 1))).expiresAt, T(HOLD));
+    await assert.rejects(acq(store, "worker-c", HOLD), failsWith("operation-ref-reused"));
+  });
+
+  it("receipt pin, cleanup and settlement roll back together and replay immutably", async (store) => {
+    await claimRef(store);
+    await acq(store, "worker-a", 0);
+    await run(store, "saveCheckpoint", checkpointAt("worker-a", 1, 1));
+    const input = { ...hold("worker-a", 1, 2), receiptDigest: D("receipt") };
+    await assert.rejects(run(store, "settle", { ...input, receiptDigest: "bad" }), failsWith("invalid-request"));
+    await assert.rejects(store.transact(async tx => {
+      await L.settle(tx, input);
+      assert.equal((await intakeClaim(tx, REF)).receiptDigest, input.receiptDigest);
+      throw new Error("abort");
+    }), /abort/);
+    assert.equal((await store.read(r => intakeClaim(r, REF))).receiptDigest, undefined);
+    assert.equal((await reusable(store)).size, 7);
+    const settled = await run(store, "settle", input);
+    assert.equal(settled.requestDigest, D(REF));
+    assert.equal(settled.receiptDigest, D("receipt"));
+    assert.deepEqual(await run(store, "settle", input), settled);
+    assert.deepEqual((await claimRef(store)).claim, settled);
+    assert.equal((await acq(store, "worker-b", 3)).receiptDigest, D("receipt"));
+    await assert.rejects(run(store, "settle", { ...input, receiptDigest: D("another") }), failsWith("operation-ref-reused"));
+    await assert.rejects(run(store, "settle", { ...input, owner: "worker-b" }), failsWith("operation-ref-reused"));
+    assert.equal(await reusable(store), null);
+  });
+
+  it("all writes advance the trusted clock and seals require a live grant", async (store) => {
+    await claimRef(store);
+    await assert.rejects(acq(store, "worker-a", -1), failsWith("invalid-request", /clock/));
+    await acq(store, "worker-a", 0);
+    await run(store, "recordProgress", progressAt("worker-a", 1, 10));
+    await assert.rejects(run(store, "saveCheckpoint", checkpointAt("worker-a", 1, 9)), failsWith("invalid-request", /clock/));
+    await run(store, "saveCheckpoint", checkpointAt("worker-a", 1, 20));
+    await assert.rejects(run(store, "renew", hold("worker-a", 1, 19)), failsWith("invalid-request", /clock/));
+    await run(store, "assert", hold("worker-a", 1, 21));
+    await assert.rejects(run(store, "settle", hold("worker-a", 1, 20)), failsWith("invalid-request", /clock/));
+    const seal = extra => store.transact(tx => sealIntakeFinding(tx, {
+      operationRef: REF, sealId: "seal", sealedAt: T(TTL), releaseAt: T(TTL + 1), payload: MARKER, ...extra,
+    }));
+    await assert.rejects(seal({}), failsWith("operation-ref-reused"));
+    const stale = { requestDigest: D(REF), owner: "worker-a", fence: 1 };
+    await assert.rejects(seal(stale), failsWith("operation-ref-reused"));
+    await acq(store, "worker-a", TTL);
+    await assert.rejects(seal(stale), failsWith("operation-ref-reused"));
+    assert.equal(await seal({ ...stale, fence: 2 }), "sealed");
   });
 
   it("a settled claim replays as settled for any caller and refuses every later lease write", async (store) => {
@@ -187,7 +241,7 @@ function suite(name, open) {
     await assert.rejects(run(store, "saveCheckpoint", checkpointAt("worker-a", 1, 3000)), failsWith("invalid-request", /settled/));
   });
 
-  it("the unfenced helpers are refused while another owner's lease is live, and work again once it lapses", async (store) => {
+  it("the unfenced helpers are refused even once a lease lapses", async (store) => {
     const plain = (ms) => ({ operationRef: REF, requestDigest: D(REF), at: T(ms) });
     await claimRef(store);
     await acq(store, "worker-a", 0);
@@ -199,11 +253,10 @@ function suite(name, open) {
       policyDigest: D("policy"), result: { note: MARKER },
     })), failsWith("operation-ref-reused", /leased/));
     await assert.rejects(store.transact((tx) => settleIntake(tx, plain(1))), failsWith("operation-ref-reused", /leased/));
-    await store.transact((tx) => recordIntakeProgress(tx, {
+    await assert.rejects(store.transact((tx) => recordIntakeProgress(tx, {
       ...plain(TTL), path: "a.bin", state: "hashing", bytesDone: 1, bytesTotal: 2,
-    }));
-    const settled = await store.transact((tx) => settleIntake(tx, plain(TTL + 1)));
-    assert.equal(settled.settledAt, T(TTL + 1));
+    })), failsWith("operation-ref-reused"));
+    await assert.rejects(store.transact((tx) => settleIntake(tx, plain(TTL + 1))), failsWith("operation-ref-reused"));
   });
 
   it("a claim that was never made cannot be leased", async (store) => {
@@ -273,7 +326,7 @@ function suite(name, open) {
     await claimRef(store);
     await acq(store, "worker-a", 0);
     assert.equal(await store.transact((tx) => sealIntakeFinding(tx, {
-      sealId: "seal-l", operationRef: REF, payload: { note: MARKER }, sealedAt: T(0), releaseAt: T(0),
+      requestDigest: D(REF), owner: "worker-a", fence: 1, sealId: "seal-l", operationRef: REF, payload: { note: MARKER }, sealedAt: T(0), releaseAt: T(0),
     })), "sealed");
     await acq(store, "worker-b", TTL);
     await assert.rejects(store.transact(async (tx) => {
@@ -352,5 +405,12 @@ test("postgres restart: a lease, its checkpoints and the order of fences survive
   assert.deepEqual([taken.outcome, taken.takenOver, taken.lease.fence], ["acquired", true, 2]);
   await assert.rejects(run(store, "settle", hold("worker-a", 1, TTL)), failsWith("operation-ref-reused"));
   assert.equal((await reusable(store))?.result.note, MARKER);
+  await run(store, "settle", { ...hold("worker-b", 2, TTL), receiptDigest: D("receipt") });
+  await store.close();
+  client = await openPglite(dir);
+  store = await openPostgresStore({ client, ownsClient: true });
+  assert.equal((await store.read(r => intakeClaim(r, REF))).receiptDigest, D("receipt"));
+  await assert.rejects(run(store, "settle", { ...hold("worker-b", 2, TTL), receiptDigest: D("other") }),
+    failsWith("operation-ref-reused"));
   await store.close();
 });

@@ -60,6 +60,8 @@ export interface IntakeClaim {
   readonly claimedAt: string;
   /** Set once by settleIntake; a settled claim holds no progress, checkpoints or lease. */
   readonly settledAt: string | null;
+  /** Absent on open claims and legacy settlements. Never inferred from requestDigest. */
+  readonly receiptDigest?: string;
 }
 
 export interface IntakeFileProgress {
@@ -247,7 +249,7 @@ function on<T>(tx: unknown, write: boolean, fn: (rows: IntakeRows) => Promise<T>
   return result;
 }
 
-/** The claim a write belongs to: present, for the same request, not settled, and not under another owner's live lease. */
+/** The claim a write belongs to: present, for the same request, not settled, and authorized by the current fence when leased. */
 async function activeClaim(
   rows: IntakeRows, operationRef: string, requestDigest: string, nowMs: number, holder: Holder | null,
 ): Promise<StoredClaim> {
@@ -260,15 +262,21 @@ async function activeClaim(
   return claim;
 }
 
-/**
- * While a lease is live, only its holder may write through a lease. The unfenced helpers
- * pass no holder, so they are refused until the lease is released or lapses.
- */
+/** Once fenced, even a lapsed or relinquished claim needs a fresh grant. */
 function guardLease(stored: StoredClaim, nowMs: number, holder: Holder | null): void {
-  const lease = stored.lease ?? null;
-  if (lease === null || nowMs >= Date.parse(lease.expiresAt)) return;
-  if (holder !== null && lease.owner === holder.owner && lease.fence === holder.fence) return;
-  throw conflict("The claim is leased by another owner");
+  if (holder !== null) {
+    heldBy(stored, holder.owner, holder.fence, nowMs);
+    return;
+  }
+  if (stored.fence !== undefined || stored.lease != null) throw conflict("The claim requires a leased writer");
+  checkClock(stored, nowMs);
+}
+
+async function observe(rows: IntakeRows, stored: StoredClaim, ms: number): Promise<void> {
+  const seenAt = iso(ms);
+  if (seenAt !== (stored.seenAt ?? stored.claimedAt)) {
+    await rows.putClaim(stored.operationRef, stored.requestDigest, canonicalize({ ...stored, seenAt }));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -282,9 +290,12 @@ function guardLease(stored: StoredClaim, nowMs: number, holder: Holder | null): 
 interface StoredClaim extends IntakeClaim {
   /** Highest fencing token issued for the claim. A new grant takes the next one; tokens are never reused. */
   readonly fence?: number;
+  /** First grant across all owners, retained on relinquish and takeover. */
+  readonly startedAt?: string;
+  readonly settledOwner?: string;
   /** Null or absent when no lease is held. Owner and fence are never part of a claim view; a grant returns them to its own holder only. */
   readonly lease?: StoredLease | null;
-  /** The latest time a lease operation or settlement recorded. Earlier times are refused. */
+  /** The latest time a claim write recorded. Earlier times are refused. */
   readonly seenAt?: string;
 }
 
@@ -296,12 +307,13 @@ interface StoredLease {
   readonly expiresAt: string;
 }
 
-/** The public view of a claim: exactly the four fields a claim has always had. */
+/** Preserve the legacy shape unless a receipt was pinned. */
 const claimView = (stored: StoredClaim): IntakeClaim => ({
   operationRef: stored.operationRef,
   requestDigest: stored.requestDigest,
   claimedAt: stored.claimedAt,
   settledAt: stored.settledAt,
+  ...(stored.receiptDigest === undefined ? {} : { receiptDigest: stored.receiptDigest }),
 });
 
 // ---------------------------------------------------------------------------
@@ -348,21 +360,32 @@ export async function intakeClaim(tx: object, operationRef: string): Promise<Int
  * stays, so the reference cannot be claimed for another request. Idempotent.
  */
 export async function settleIntake(
-  tx: object, input: { readonly operationRef: string; readonly requestDigest: string; readonly at: string },
+  tx: object, input: { readonly operationRef: string; readonly requestDigest: string; readonly at: string; readonly receiptDigest?: string },
 ): Promise<IntakeClaim> {
-  const given = fields(input, ["operationRef", "requestDigest", "at"]);
+  return settle(tx, fields(input, ["operationRef", "requestDigest", "at", "receiptDigest"]), null);
+}
+
+async function settle(tx: object, given: Record<string, unknown>, holder: Holder | null): Promise<IntakeClaim> {
   const operationRef = token(given.operationRef, "operation reference");
   const requestDigest = digestOf(given.requestDigest, "request digest");
-  const settleMs = instant(given.at, "settle time");
-  const settledAt = given.at as string;
+  const { at, ms } = timeOf(given.at, "settle time");
+  const receiptDigest = given.receiptDigest === undefined ? undefined : digestOf(given.receiptDigest, "receipt digest");
   return on(tx, true, async (rows) => {
-    const text = await rows.claim(operationRef);
-    if (text === null) throw invalid("The operation reference has not been claimed");
-    const claim = parse<StoredClaim>(text);
-    if (claim.requestDigest !== requestDigest) throw conflict("Reference belongs to a different request");
-    if (claim.settledAt !== null) return claimView(claim);
-    guardLease(claim, settleMs, null);
-    const settled: StoredClaim = { ...claim, settledAt, lease: null };
+    const claim = await storedClaim(rows, operationRef, requestDigest);
+    if (claim.settledAt !== null) {
+      if (receiptDigest !== undefined && receiptDigest !== claim.receiptDigest) throw conflict("Receipt does not match settlement");
+      if (claim.settledOwner !== undefined && (holder?.owner !== claim.settledOwner || holder.fence !== claim.fence)) {
+        throw conflict("The settlement belongs to another grant");
+      }
+      checkClock(claim, ms);
+      return claimView(claim);
+    }
+    guardLease(claim, ms, holder);
+    const settled: StoredClaim = {
+      ...claim, settledAt: at, seenAt: at, lease: null,
+      ...(holder === null ? {} : { settledOwner: holder.owner }),
+      ...(receiptDigest === undefined ? {} : { receiptDigest }),
+    };
     await rows.clearFiles(operationRef);
     await rows.putClaim(operationRef, requestDigest, canonicalize(settled));
     return claimView(settled);
@@ -380,7 +403,7 @@ async function putFile(
   rows: IntakeRows, kind: IntakeFileKind, operationRef: string, requestDigest: string, path: string, text: string,
   guard: { readonly nowMs: number; readonly holder: Holder | null },
 ): Promise<void> {
-  await activeClaim(rows, operationRef, requestDigest, guard.nowMs, guard.holder);
+  const claim = await activeClaim(rows, operationRef, requestDigest, guard.nowMs, guard.holder);
   const key = pathKey(path);
   const stored = await rows.file(kind, operationRef, key);
   if (stored === null) {
@@ -389,6 +412,7 @@ async function putFile(
     throw integrity("stored intake state does not match its key");
   }
   await rows.putFile(kind, operationRef, key, text);
+  await observe(rows, claim, guard.nowMs);
 }
 
 /** A progress row, validated, with its canonical text. */
@@ -493,12 +517,16 @@ export async function reusableIntakeCheckpoint(tx: object, input: {
 export async function sealIntakeFinding(tx: object, input: {
   readonly sealId: string; readonly operationRef: string; readonly payload: JsonValue;
   readonly sealedAt: string; readonly releaseAt: string;
+  /** Required together when sealing for a leased claim. */
+  readonly requestDigest?: string; readonly owner?: string; readonly fence?: number;
 }): Promise<"sealed" | "existing"> {
-  const given = fields(input, ["sealId", "operationRef", "payload", "sealedAt", "releaseAt"]);
+  const given = fields(input, ["sealId", "operationRef", "payload", "sealedAt", "releaseAt", "requestDigest", "owner", "fence"]);
+  const holder = given.owner === undefined && given.fence === undefined && given.requestDigest === undefined
+    ? null : holderOf(given);
   const sealId = token(given.sealId, "seal id");
   const operationRef = token(given.operationRef, "operation reference");
   const payload = opaque(given.payload, "maxSealedPayloadBytes", "A sealed payload");
-  instant(given.sealedAt, "seal time");
+  const ms = instant(given.sealedAt, "seal time");
   const releaseMs = instant(given.releaseAt, "release time");
   const row: SealedIntakeFinding = {
     sealId, operationRef, payload, sealedAt: given.sealedAt as string, releaseAt: given.releaseAt as string,
@@ -506,12 +534,22 @@ export async function sealIntakeFinding(tx: object, input: {
   const digest = sha256Hex(canonicalize({ operationRef, payload, releaseAt: row.releaseAt }));
   const text = canonicalize(row);
   return on(tx, true, async (rows) => {
+    const claimText = await rows.claim(operationRef);
+    const claim = claimText === null ? null : parse<StoredClaim>(claimText);
+    if (holder !== null && digestOf(given.requestDigest, "request digest") !== claim?.requestDigest) {
+      throw conflict("Reference does not match the grant");
+    }
+    if (claim !== null) {
+      if (claim.settledAt !== null) throw invalid("The claim is settled");
+      guardLease(claim, ms, holder);
+    }
     const stored = await rows.sealDigest(sealId);
     if (stored !== null) {
       if (stored !== digest) throw conflict("Seal id belongs to different content");
       return "existing" as const;
     }
     await rows.putSeal(sealId, releaseMs, digest, text);
+    if (claim !== null) await observe(rows, claim, ms);
     return "sealed" as const;
   });
 }
@@ -563,13 +601,15 @@ export async function consumeDueIntakeFindings(tx: object, input: {
 //      `expiresAt` (about a third of the ttl). A failed renew means the lease is lost:
 //      stop, write nothing more.
 //   5. Final publication, in ONE writer transaction: claimIntake.lease.settle(...) with
-//      the publication (consumeDueIntakeFindings, record writes) before it. Settle checks
+//      receiptDigest of the durable receipt after publication. For seals on this claim,
+//      pass requestDigest, owner and fence to sealIntakeFinding before settlement. Settle checks
 //      the lease in that transaction and clears progress, checkpoints and the lease.
 //   6. On a normal stop without settling: claimIntake.lease.relinquish(...). Checkpoints
 //      and progress are kept so a successor can resume from them.
 // Writer transactions are serialized by both stores, so a check and the write it guards
 // commit or roll back together. The clock is the caller's `at`, which the facade must take
-// from the store's trusted clock; this module refuses any `at` earlier than one it has seen.
+// from its trusted UTC clock inside the transaction (including retries), never from the
+// package, child or client. Snapshot assertions cannot advance the persisted clock.
 
 /** Bounds of a lease. Defaults are justified in the result file; they are not configurable at runtime. */
 export interface IntakeLeaseLimits {
@@ -579,7 +619,7 @@ export interface IntakeLeaseLimits {
   readonly minTtlMs: number;
   /** Largest time-to-live: each grant or renewal extends the lease at most this far past its own time. */
   readonly maxTtlMs: number;
-  /** A grant never runs past its own acquisition plus this. A takeover starts a new grant, so a claim's total time is not capped here. */
+  /** Maximum elapsed time from the first grant, including all successors. */
   readonly maxHoldMs: number;
 }
 
@@ -587,7 +627,7 @@ const LEASE_LIMITS: IntakeLeaseLimits = Object.freeze({
   defaultTtlMs: 60_000,
   minTtlMs: 1_000,
   maxTtlMs: 300_000,
-  maxHoldMs: 86_400_000,
+  maxHoldMs: (36 * 60 + 20) * 60_000, // Full inspection plus four maximum TTLs for settlement.
 });
 
 /** What a grant tells the holder. The fence is private to the holder: never log it or return it to a client. */
@@ -607,7 +647,7 @@ export interface IntakeLeaseGrant {
 export type IntakeLeaseAcquisition =
   | { readonly outcome: "acquired"; readonly lease: IntakeLeaseGrant; readonly resumed: boolean; readonly takenOver: boolean }
   | { readonly outcome: "active"; readonly expiresAt: string }
-  | { readonly outcome: "settled"; readonly settledAt: string };
+  | { readonly outcome: "settled"; readonly settledAt: string; readonly receiptDigest?: string };
 
 export interface IntakeLeaseAcquireInput {
   readonly operationRef: string; readonly requestDigest: string; readonly owner: string; readonly at: string;
@@ -645,7 +685,7 @@ export interface IntakeLeaseApi {
   /** Releases a lease the holder still has. False, and no change, for any other caller. */
   relinquish(tx: object, input: IntakeLeaseHolderInput): Promise<boolean>;
   /** Settles the claim in this transaction if the holder's lease is current. A settled claim replays. */
-  settle(tx: object, input: IntakeLeaseHolderInput): Promise<IntakeClaim>;
+  settle(tx: object, input: IntakeLeaseHolderInput & { readonly receiptDigest?: string }): Promise<IntakeClaim>;
   recordProgress(tx: object, input: IntakeLeaseProgressInput): Promise<void>;
   saveCheckpoint(tx: object, input: IntakeLeaseCheckpointInput): Promise<void>;
 }
@@ -663,18 +703,27 @@ function ttlOf(value: unknown): number {
 
 /** Expiry of a lease granted or renewed at `nowMs`: its ttl, but never past the hold cap from its first acquisition. */
 function expiryOf(acquiredAt: string, nowMs: number, ttlMs: number): string {
-  return iso(Math.min(nowMs + ttlMs, Date.parse(acquiredAt) + LEASE_LIMITS.maxHoldMs));
+  const end = instant(acquiredAt, "first grant") + LEASE_LIMITS.maxHoldMs;
+  if (nowMs >= end) throw conflict("The intake hold limit has elapsed");
+  const expiry = iso(Math.min(nowMs + ttlMs, end));
+  instant(expiry, "lease expiry");
+  return expiry;
 }
 
 /** Refuses an `at` earlier than the latest time the store recorded. */
 function checkClock(stored: StoredClaim, nowMs: number): void {
-  if (stored.seenAt !== undefined && nowMs < Date.parse(stored.seenAt)) throw invalid("The lease clock moved backwards");
+  const previous = stored.seenAt ?? stored.settledAt ?? stored.claimedAt;
+  if (nowMs < instant(previous, "previous clock") || nowMs < instant(stored.claimedAt, "claim time")) {
+    throw invalid("The lease clock moved backwards");
+  }
 }
 
 /** The lease the holder has right now, or null. Expired means null: the instant of expiry is already too late. */
 function currentLease(stored: StoredClaim, owner: string, fence: number, nowMs: number): StoredLease | null {
   const lease = stored.lease ?? null;
-  if (lease === null || lease.owner !== owner || lease.fence !== fence || nowMs >= Date.parse(lease.expiresAt)) return null;
+  if (lease === null || lease.owner !== owner || lease.fence !== fence || stored.fence !== fence
+    || nowMs >= instant(lease.expiresAt, "lease expiry")
+    || nowMs >= instant(stored.startedAt ?? stored.claimedAt, "first grant") + LEASE_LIMITS.maxHoldMs) return null;
   return lease;
 }
 
@@ -726,20 +775,29 @@ async function acquireLease(tx: object, input: IntakeLeaseAcquireInput): Promise
   const ttlMs = ttlOf(given.ttlMs);
   return on(tx, true, async (rows): Promise<IntakeLeaseAcquisition> => {
     const stored = await storedClaim(rows, operationRef, requestDigest);
-    if (stored.settledAt !== null) return { outcome: "settled", settledAt: stored.settledAt };
     checkClock(stored, nowMs);
+    if (stored.settledAt !== null) return {
+      outcome: "settled", settledAt: stored.settledAt,
+      ...(stored.receiptDigest === undefined ? {} : { receiptDigest: stored.receiptDigest }),
+    };
     const previous = stored.lease ?? null;
-    const live = previous !== null && nowMs < Date.parse(previous.expiresAt);
+    // Legacy fenced rows may have lost the original grant on takeover. Use
+    // claim creation as the conservative bound, never the most recent owner.
+    const startedAt = stored.startedAt ?? (stored.fence === undefined ? at : stored.claimedAt);
+    const expiresAt = expiryOf(startedAt, nowMs, ttlMs);
+    const live = previous !== null && nowMs < instant(previous.expiresAt, "lease expiry");
     if (previous !== null && live && previous.owner !== owner) {
+      await observe(rows, stored, nowMs);
       return { outcome: "active", expiresAt: previous.expiresAt };
     }
     const resumed = previous !== null && live;
     // A fresh grant takes the next fencing token; a retry by the holder keeps its own.
     const fence = previous !== null && resumed ? previous.fence : (stored.fence ?? 0) + 1;
+    if (!Number.isSafeInteger(fence)) throw integrity("Fencing token exhausted");
     const acquiredAt = previous !== null && resumed ? previous.acquiredAt : at;
-    const lease: StoredLease = { owner, fence, acquiredAt, renewedAt: at, expiresAt: expiryOf(acquiredAt, nowMs, ttlMs) };
+    const lease: StoredLease = { owner, fence, acquiredAt, renewedAt: at, expiresAt };
     await rows.putClaim(operationRef, requestDigest, canonicalize({
-      ...stored, fence: Math.max(stored.fence ?? 0, fence), lease, seenAt: at,
+      ...stored, startedAt, fence, lease, seenAt: at,
     }));
     return { outcome: "acquired", lease: grantOf(operationRef, lease), resumed, takenOver: previous !== null && !resumed };
   });
@@ -755,7 +813,7 @@ async function renewLease(tx: object, input: IntakeLeaseRenewInput): Promise<Int
   return on(tx, true, async (rows) => {
     const stored = await storedClaim(rows, operationRef, requestDigest);
     const lease = heldBy(stored, holder.owner, holder.fence, nowMs);
-    const renewed: StoredLease = { ...lease, renewedAt: at, expiresAt: expiryOf(lease.acquiredAt, nowMs, ttlMs) };
+    const renewed: StoredLease = { ...lease, renewedAt: at, expiresAt: expiryOf(stored.startedAt ?? stored.claimedAt, nowMs, ttlMs) };
     await rows.putClaim(operationRef, requestDigest, canonicalize({ ...stored, lease: renewed, seenAt: at }));
     return grantOf(operationRef, renewed);
   });
@@ -768,7 +826,9 @@ async function assertLease(tx: object, input: IntakeLeaseHolderInput): Promise<v
   const holder = holderOf(given);
   const { ms: nowMs } = timeOf(given.at, "lease time");
   await on(tx, false, async (rows) => {
-    heldBy(await storedClaim(rows, operationRef, requestDigest), holder.owner, holder.fence, nowMs);
+    const stored = await storedClaim(rows, operationRef, requestDigest);
+    heldBy(stored, holder.owner, holder.fence, nowMs);
+    if (binding(tx).backend.writable) await observe(rows, stored, nowMs);
   });
 }
 
@@ -788,22 +848,9 @@ async function relinquishLease(tx: object, input: IntakeLeaseHolderInput): Promi
   });
 }
 
-async function settleLease(tx: object, input: IntakeLeaseHolderInput): Promise<IntakeClaim> {
-  const given = fields(input, ["operationRef", "requestDigest", "owner", "fence", "at"]);
-  const operationRef = token(given.operationRef, "operation reference");
-  const requestDigest = digestOf(given.requestDigest, "request digest");
-  const holder = holderOf(given);
-  const { at, ms: nowMs } = timeOf(given.at, "settle time");
-  return on(tx, true, async (rows) => {
-    const stored = await storedClaim(rows, operationRef, requestDigest);
-    // A settled claim replays as it was settled; nothing is written.
-    if (stored.settledAt !== null) return claimView(stored);
-    heldBy(stored, holder.owner, holder.fence, nowMs);
-    const settled: StoredClaim = { ...stored, settledAt: at, lease: null, seenAt: at };
-    await rows.clearFiles(operationRef);
-    await rows.putClaim(operationRef, requestDigest, canonicalize(settled));
-    return claimView(settled);
-  });
+async function settleLease(tx: object, input: IntakeLeaseHolderInput & { readonly receiptDigest?: string }): Promise<IntakeClaim> {
+  const given = fields(input, ["operationRef", "requestDigest", "owner", "fence", "at", "receiptDigest"]);
+  return settle(tx, given, holderOf(given));
 }
 
 async function recordLeasedProgress(tx: object, input: IntakeLeaseProgressInput): Promise<void> {
@@ -811,7 +858,6 @@ async function recordLeasedProgress(tx: object, input: IntakeLeaseProgressInput)
   const holder = holderOf(given);
   const progress = progressOf(given);
   await on(tx, true, async (rows) => {
-    heldBy(await storedClaim(rows, progress.operationRef, progress.requestDigest), holder.owner, holder.fence, Date.parse(progress.row.at));
     await putFile(rows, "progress", progress.operationRef, progress.requestDigest, progress.row.path, progress.text,
       { nowMs: Date.parse(progress.row.at), holder });
   });
@@ -822,8 +868,6 @@ async function saveLeasedCheckpoint(tx: object, input: IntakeLeaseCheckpointInpu
   const holder = holderOf(given);
   const checkpoint = checkpointOf(given);
   await on(tx, true, async (rows) => {
-    heldBy(await storedClaim(rows, checkpoint.operationRef, checkpoint.requestDigest), holder.owner, holder.fence,
-      Date.parse(checkpoint.row.at));
     await putFile(rows, "checkpoint", checkpoint.operationRef, checkpoint.requestDigest, checkpoint.row.path, checkpoint.text,
       { nowMs: Date.parse(checkpoint.row.at), holder });
   });
