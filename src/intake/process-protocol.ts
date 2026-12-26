@@ -19,6 +19,8 @@ import type { InspectionEvent, InspectionPhase, InspectionProgressEvent, Inspect
 export const INSPECTION_WIRE_LIMITS = Object.freeze({
   /** Encoded bytes of one frame, and so the most the parent ever buffers for one. */
   maxFrameBytes: 1_048_576,
+  /** All file results of one inspection together, as JSON: the inspection's own output cap. */
+  maxResultBytes: 67_108_864,
   maxFindingsPerFile: 4096,
   /** UTF-16 code units. */
   maxFindingKindLength: 256,

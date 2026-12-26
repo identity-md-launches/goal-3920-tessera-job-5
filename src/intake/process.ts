@@ -32,10 +32,10 @@ import {
 } from "./policy.js";
 import type {
   InspectionEndEvent, InspectionEvent, InspectionEventSink, InspectionInput, InspectionJob, IsolationBudgets,
-  IsolationFailureCode, IsolationResult, IsolationRunner,
+  IsolationFailureCode, IsolationResult, IsolationRunner, InspectedFile, InspectionProgressEvent,
 } from "./ports.js";
 import {
-  InspectionFrameDecoder, InspectionProtocolError, InspectionSequence,
+  INSPECTION_WIRE_LIMITS, InspectionFrameDecoder, InspectionProtocolError, InspectionSequence,
   decodeIntakeLimits, encodeIntakeLimits, encodeLengthPrefixed, parseInspectionFrame,
 } from "./process-protocol.js";
 
@@ -69,16 +69,23 @@ export const PROCESS_HARD_CAPS = Object.freeze({
  */
 export const INSPECTION_MODULES: readonly string[] = Object.freeze([
   "intake/child.js",
-  "intake/policy.js",
+  "intake/gguf.js",
+  "intake/input.js",
+  "intake/inspection.js",
   "intake/paths.js",
+  "intake/pickle.js",
+  "intake/policy.js",
   "intake/process-protocol.js",
+  "intake/safetensors.js",
+  "intake/tar.js",
+  "intake/zip.js",
   "verify/sha256.js",
 ]);
 
-/** Builtins those modules may import. `node:fs` and `node:fs/promises` are served as read-only, link-refusing subsets. */
+/** The builtins those modules import, and no others. `node:fs` and `node:fs/promises` are served as read-only, link-refusing subsets. */
 export const INSPECTION_BUILTINS: readonly string[] = Object.freeze([
-  "node:fs", "node:fs/promises", "node:buffer", "node:crypto", "node:events", "node:path", "node:stream",
-  "node:stream/promises", "node:string_decoder", "node:timers", "node:timers/promises", "node:util", "node:zlib",
+  "node:crypto", "node:fs", "node:fs/promises", "node:path", "node:stream", "node:stream/promises",
+  "node:util", "node:util/types", "node:zlib",
 ]);
 
 const MAX_BUNDLE_BYTES = 8 * MiB;
@@ -173,8 +180,10 @@ const BOOTSTRAP = String.raw`"use strict";
       if (typeof flags === "number" && (flags & WRITE) === 0) return flags | C.O_NOFOLLOW | C.O_NONBLOCK;
       return denied();
     };
-    const verifyOpened = (target, opened) => {
-      if (!opened.isFile()) refuse("intake/special-file-rejected");
+    // O_DIRECTORY opens a guard on a directory's identity. Any other open must yield a regular file.
+    const verifyOpened = (target, mode, opened) => {
+      const expected = (mode & C.O_DIRECTORY) !== 0 ? opened.isDirectory() : opened.isFile();
+      if (!expected) refuse("intake/special-file-rejected");
       const named = fs.lstatSync(check(target, true), { bigint: true });
       if (named.dev !== opened.dev || named.ino !== opened.ino) refuse("intake/input-changed");
     };
@@ -188,7 +197,7 @@ const BOOTSTRAP = String.raw`"use strict";
         const mode = openFlags(flags);
         const target = check(p, true);
         const fd = fs.openSync(target, mode);
-        try { verifyOpened(target, fs.fstatSync(fd, { bigint: true })); return fd; }
+        try { verifyOpened(target, mode, fs.fstatSync(fd, { bigint: true })); return fd; }
         catch (error) { fs.closeSync(fd); throw error; }
       },
       readSync: fs.readSync, closeSync: fs.closeSync, fstatSync: fs.fstatSync,
@@ -204,7 +213,7 @@ const BOOTSTRAP = String.raw`"use strict";
         const mode = openFlags(flags);
         const target = check(p, true);
         const handle = await fs.promises.open(target, mode);
-        try { verifyOpened(target, await handle.stat({ bigint: true })); return handle; }
+        try { verifyOpened(target, mode, await handle.stat({ bigint: true })); return handle; }
         catch (error) { await handle.close(); throw error; }
       },
     };
@@ -238,8 +247,8 @@ const BOOTSTRAP = String.raw`"use strict";
     });
 
     const sameInput = () => {
-      const now = fs.lstatSync(root, { bigint: true });
-      return String(now.dev) === job.input.dev && String(now.ino) === job.input.ino
+      const now = fs.lstatSync(root, { bigint: true, throwIfNoEntry: false });
+      return now !== undefined && String(now.dev) === job.input.dev && String(now.ino) === job.input.ino
         && (job.input.kind === "directory" ? now.isDirectory() : now.isFile());
     };
     const main = async () => {
@@ -738,4 +747,35 @@ export function createProcessIsolationRunner(): IsolationRunner {
       }
     },
   });
+}
+
+/** What `collectInspection` returns. `files` is empty unless the inspection completed with outcome `observed`. */
+export interface CollectedInspection {
+  readonly result: IsolationResult;
+  readonly files: readonly InspectedFile[];
+}
+
+/**
+ * Runs `job` and returns its files only if the whole input was observed. After
+ * a rejection, crash, cancellation or exceeded budget every partial result is
+ * dropped. Retained results are bounded in total, whatever the child sends;
+ * passing the bound ends the run as `delivery-failed`. A caller that persists
+ * files as they arrive uses the runner directly and must discard them itself.
+ */
+export async function collectInspection(
+  runner: IsolationRunner,
+  job: InspectionJob,
+  onProgress?: (event: InspectionProgressEvent) => Promise<void> | void,
+): Promise<CollectedInspection> {
+  const files: InspectedFile[] = [];
+  let retained = 0;
+  const result = await runner.run(job, async (event) => {
+    if (event.type === "progress") return onProgress?.(event);
+    if (event.type !== "file") return;
+    retained += Buffer.byteLength(JSON.stringify(event.file));
+    if (retained > INSPECTION_WIRE_LIMITS.maxResultBytes) throw new Error("inspection result too large");
+    files.push(event.file);
+  });
+  const observed = result.outcome === "completed" && result.value.outcome === "observed";
+  return Object.freeze({ result, files: Object.freeze(observed ? files : []) });
 }

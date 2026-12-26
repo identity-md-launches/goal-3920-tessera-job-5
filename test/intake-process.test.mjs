@@ -29,16 +29,20 @@ const linux = process.platform === "linux";
 
 const FIXTURE = String.raw`
 import { createHash } from "node:crypto";
+import { constants as C, openSync, closeSync } from "node:fs";
 import { open, readdir, lstat } from "node:fs/promises";
-import { setTimeout as sleep } from "node:timers/promises";
 import { createBoundedHash } from "../verify/sha256.js";
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const digest = (text) => createHash("sha256").update(text).digest("hex");
 const file = (path, details = [], size = 0) => ({ type: "file", file: {
   path, size, sha256: digest(""), incomplete: false, findings: details.map((detail) => ({ kind: "probe", detail: String(detail) })),
 } });
 const progress = (path, declaredBytes, bytesRead, phase = "hashing") => ({ type: "progress", path, declaredBytes, bytesRead, phase });
 const attempt = async (run) => { try { await run(); return "allowed"; } catch (error) { return error.code ?? error.name; } };
+
+const openWith = (path, flags) => attempt(async () => { await (await open(path, flags)).close(); });
+const openSyncWith = (path, flags) => attempt(() => closeSync(openSync(path, flags)));
 
 async function readText(path) {
   const handle = await open(path);
@@ -84,6 +88,18 @@ export async function runInspection({ input, limits, emit }) {
         dotdot: await attempt(() => readText(root + "/../sibling")),
         write: await attempt(() => open(root + "/new", "w")),
         writeExisting: await attempt(() => open(root + "/scenario", "r+")),
+        guard: await openWith(root, C.O_RDONLY | C.O_DIRECTORY),
+        guardSync: await openSyncWith(root, C.O_RDONLY | C.O_DIRECTORY),
+        guardRead: await attempt(async () => {
+          const handle = await open(root, C.O_RDONLY | C.O_DIRECTORY);
+          try { await handle.read(Buffer.alloc(1), 0, 1, 0); } finally { await handle.close(); }
+        }),
+        directoryAsFile: [await openWith(root), await openSyncWith(root)].join(),
+        fileAsDirectory: [await openWith(root + "/scenario", C.O_DIRECTORY), await openSyncWith(root + "/scenario", C.O_DIRECTORY)].join(),
+        guardLink: [await openWith(root + "/dirlink", C.O_DIRECTORY), await openSyncWith(root + "/dirlink", C.O_DIRECTORY)].join(),
+        guardOutside: [await openWith(argument + "-dir", C.O_DIRECTORY), await openSyncWith(argument + "-dir", C.O_DIRECTORY)].join(),
+        guardParent: await openWith(root.slice(0, root.lastIndexOf("/")), C.O_DIRECTORY),
+        guardWrite: [await openWith(root, C.O_DIRECTORY | C.O_RDWR), await openSyncWith(root, C.O_DIRECTORY | C.O_CREAT)].join(),
         net: await attempt(() => import("node:net")),
         http: await attempt(() => import("node:http")),
         dns: await attempt(() => import("node:dns")),
@@ -360,6 +376,7 @@ describe("isolation", { timeout: 120_000 }, () => {
     writeFileSync(path.join(outside, "secret"), "secret");
     const dir = input(`probe|${sibling}`);
     writeFileSync(sibling, "secret");
+    mkdirSync(`${sibling}-dir`);
     symlinkSync(sibling, path.join(dir, "link"));
     symlinkSync(outside, path.join(dir, "dirlink"));
     const saved = { ...process.env };
@@ -377,7 +394,10 @@ describe("isolation", { timeout: 120_000 }, () => {
     const no = "ERR_ACCESS_DENIED";
     assert.deepEqual(JSON.parse(events[0].file.findings[0].detail), {
       sibling: no, siblingStat: no, link: "intake/link-rejected", linkedDirectory: "intake/link-rejected", dotdot: "ERR_INVALID_ARG_VALUE",
-      write: no, writeExisting: no, net: no, http: no, dns: no, child: no, worker: no, module: no, data: no, unlisted: no,
+      write: no, writeExisting: no,
+      guard: "allowed", guardSync: "allowed", guardRead: "EISDIR", directoryAsFile: "intake/special-file-rejected,intake/special-file-rejected",
+      fileAsDirectory: "ENOTDIR,ENOTDIR", guardLink: "intake/link-rejected,intake/link-rejected",
+      guardOutside: `${no},${no}`, guardParent: no, guardWrite: `${no},${no}`, net: no, http: no, dns: no, child: no, worker: no, module: no, data: no, unlisted: no,
       getBuiltin: no, binding: no, kill: no, eval: "EvalError", globals: "undefined,undefined,undefined,undefined",
       env: "{}", argv: "2:1", limit: `bigint${limits.maxFileBytes}`,
     });

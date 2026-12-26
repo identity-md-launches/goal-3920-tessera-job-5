@@ -13,7 +13,14 @@ const MAX_WINDOW = 1024 * 1024;
 const MAX_GZIP_PROBE = 64n * 1024n;
 
 function changed(): never {
-  throw new Error("Intake input changed during inspection");
+  throw new IntakeError("intake/input-changed", "Input changed during inspection");
+}
+
+/** An object that was seen before and is now gone, or no longer reachable as what it was, has changed. */
+function gone(error: unknown): never {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === "ENOENT" || code === "ENOTDIR") changed();
+  throw error;
 }
 
 function link(): never {
@@ -74,14 +81,14 @@ async function rootSnapshot(input: string): Promise<Snapshot> {
 
 async function check(item: Snapshot, file?: FileHandle): Promise<void> {
   if (file) compare(item, await file.stat({ bigint: true }));
-  if (await realpath(item.path) !== item.path) link();
-  compare(item, await lstat(item.path, { bigint: true }));
+  if (await realpath(item.path).catch(gone) !== item.path) link();
+  compare(item, await lstat(item.path, { bigint: true }).catch(gone));
 }
 
 async function acquire(item: Snapshot): Promise<FileHandle> {
   await check(item);
   const file = await open(item.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK |
-    (item.directory ? constants.O_DIRECTORY : 0));
+    (item.directory ? constants.O_DIRECTORY : 0)).catch(gone);
   try {
     await check(item, file);
     return file;
@@ -335,7 +342,7 @@ export async function* readDirectory(
             throw new IntakeError("intake/path-traversal", "Entry escaped directory");
           }
           await check(parent, guard);
-          const item = await inspect(full);
+          const item = await inspect(full).catch(gone);
           const declaredBytes = item.directory ? 0n : item.size;
           accounting.addEntry({ path: raw, declaredBytes, isDirectory: item.directory });
           // A filesystem can hold two names that are equal after NFC; neither is read.
