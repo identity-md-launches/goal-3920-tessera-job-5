@@ -1,0 +1,105 @@
+{
+  "parent": "86e7ba12c6bd4057a53b194c7a877e80388a013b",
+  "parentTree": "87f89ed261525a1aa09eb04481d973a49747c42a",
+  "overlay": "e13c610bd9dd0350608f34bfbd623b0c9d509497",
+  "commit": "41a02ec5fda9b0248a7d3d2904387fc5bb0bc505",
+  "tree": "1c739cfa7678280ffb2637073f88ca61cb54e3c8",
+  "verification": "Codeload marker and git write-tree matched the pinned base. Overlay tree equalled detached HEAD. sha256sum -c SHA256SUMS verified both files. git bundle verify passed with the fetched parent. Fetched refs/heads/intake-job5 and tested detached FETCH_HEAD.",
+  "bundleSha256": "4ae9677c276903bd35ef4cb8a62ec81cdfc33ac205373e8cb3bf374ea3a0da69",
+  "launcherSha256": "b975b1878d908724a8cded72756e7e8d2428689015b7929eedaaab0bce3a735b",
+  "suites": {
+    "test/postgres/conformance.test.mjs": "8e4d04e47729239462040f0c45ba64d620909ec58c04d10eaa758eb5c91fa81d",
+    "test/postgres/concurrency.test.mjs": "0654461f0527e8add5788111d28f6c2a8bb12557bc08296ecb37c003dac54902",
+    "test/postgres/silent.test.mjs": "025b04c5e1e033290c52f7b3df62925b6e64b5a81c58fb4b5cb3cd726408304d",
+    "test/postgres/inbound.test.mjs": "e3974ff0364aa7d836716e435a89a3ca40ccc3a100212d811f5d7387b3dc14bf",
+    "test/intake-private.test.mjs": "740e15284818563358162760febb22b4cc209460a8159b3583b1aef3af9616da",
+    "test/intake-adapters.test.mjs": "2e46e2680422d15c7ade7a39fdac0859e09583c9eca60dab684360613c589ff5",
+    "test/intake-privacy.test.mjs": "4956bd6e5fb80bdb8095d8242af4d5ccb25ab2becb6c0b568549d6518853bed7"
+  },
+  "source": "https://github.com/theseus-rs/postgresql-binaries/releases/download/16.16.0/postgresql-16.16.0-x86_64-unknown-linux-gnu.tar.gz",
+  "sha256": "f668fbc685cdcb71d6a82f57035bed7d97b059e2d8a1d3adf317ec36c5e861d2",
+  "node": "24.21.0",
+  "npm": "11.19.0",
+  "install": "npm run install:offline",
+  "installExit": 0,
+  "cluster": "Fresh UTF8 initdb with SCRAM-SHA-256. SHOW listen_addresses returned 127.0.0.1 and SHOW unix_socket_directories returned empty. TMPDIR inside scratch. TESSERA_PG_URL set only for npm run test:postgres.",
+  "query": "SHOW server_version",
+  "server_version": "16.16",
+  "command": "npm run test:postgres",
+  "exit": 0,
+  "tests": 139,
+  "pass": 139,
+  "fail": 0,
+  "cancelled": 0,
+  "skipped": 0,
+  "todo": 0,
+  "counts": {
+    "live": 87,
+    "pglite": 26,
+    "memory": 25,
+    "independent": 1
+  },
+  "accounting": "Each adapter has 10 private tests, one service parent with nine children and one privacy test. Add 66 live test/postgres cases, five PGlite restart/migration/rollback cases, four memory cases and one independent API test.",
+  "failures": [],
+  "cleanup": {
+    "query": "SELECT nspname FROM pg_namespace ORDER BY 1",
+    "before": [
+      "information_schema",
+      "pg_catalog",
+      "pg_toast",
+      "public"
+    ],
+    "after": [
+      "information_schema",
+      "pg_catalog",
+      "pg_toast",
+      "public"
+    ],
+    "stop": "pg_ctl -m fast -w stop",
+    "stopExit": 0
+  },
+  "focused": {
+    "command": "node --test test/intake-projection.test.mjs test/intake-records.test.mjs",
+    "exit": 0,
+    "tests": 24,
+    "pass": 24,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0
+  },
+  "earlierAttempts": [
+    {
+      "command": "node --test test/intake-projection.test.mjs test/intake-records.test.mjs",
+      "exit": 1,
+      "reason": "Before compilation dist/contracts/canonical/index.js was missing. Repeated after the PostgreSQL launcher built dist.",
+      "locations": [
+        "test/intake-projection.test.mjs:1:1",
+        "test/intake-records.test.mjs:1:1"
+      ]
+    },
+    {
+      "command": "npm run test:postgres",
+      "exit": 1,
+      "tests": 112,
+      "pass": 104,
+      "fail": 8,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "locations": [
+        "test/intake-adapters.test.mjs:273:1",
+        "test/intake-adapters.test.mjs:274:1",
+        "test/intake-adapters.test.mjs:276:3",
+        "test/intake-adapters.test.mjs:303:1",
+        "test/intake-privacy.test.mjs:170:1",
+        "test/intake-privacy.test.mjs:174:1",
+        "test/intake-privacy.test.mjs:179:3",
+        "test/intake-private.test.mjs:417:1"
+      ],
+      "reason": "ENOENT in realpath or mkdtemp for the default temporary directory. Repeated with scratch TMPDIR on a fresh cluster.",
+      "schemasUnchanged": true,
+      "stopExit": 0
+    }
+  ]
+}
