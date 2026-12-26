@@ -1,3 +1,5 @@
+import Ajv2020 from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -20,7 +22,7 @@ import { validateWriteSet } from "../dist/persistence/validation.js";
 const { validateCanonicalRecord, validateRecordSet } = canonical;
 const {
   parseFindingRecord, parseIntakeDispositionRecord, validateFindingRecord, validateIntakeDispositionRecord,
-} = intake;
+} = canonical;
 
 const fixture = (path) => JSON.parse(readFileSync(new URL(`../fixtures/canonical/${path}`, import.meta.url)));
 const id = (kind, n) => `urn:tessera:${kind}:00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -45,7 +47,7 @@ const laterManifest = (revision = 299) => manifest(1, {
 });
 const pinOf = (record) => ({ manifestId: record.manifestId, manifestRevisionId: record.revisionId });
 
-/** The accepted Intake Disposition Record that result.md reports. */
+/** The accepted Intake Disposition Record. */
 const disposition = (changes = {}) => ({
   schemaVersion: "1",
   recordType: "intake-disposition",
@@ -77,7 +79,7 @@ const findingBody = (changes = {}) => ({
   ...changes,
 });
 
-/** The accepted Finding Record that result.md reports. */
+/** The accepted Finding Record. */
 const findingRecord = (changes = {}, body = {}) => ({
   schemaVersion: "1",
   recordType: "finding",
@@ -139,8 +141,7 @@ test("accepts both envelopes directly and through the dispatch without changing 
   assert.throws(() => parseIntakeDispositionRecord({}), intake.IntakeRecordValidationError);
   assert.throws(() => parseFindingRecord(findingBody()), intake.IntakeRecordValidationError);
   assert.throws(() => canonical.parseCanonicalRecord(disposition({ profile: "container" })), canonical.RecordValidationError);
-  // The canonical index gains no runtime name: its guide lists every one of them.
-  for (const name of Object.keys(intake)) assert.equal(Object.hasOwn(canonical, name), false, name);
+  for (const name of Object.keys(intake)) assert.equal(canonical[name], intake[name], name);
 });
 
 test("the original Finding and Status contracts are unchanged", () => {
@@ -511,4 +512,59 @@ test("intake actions need wildcard record types, no subject filter, empty target
   assert.equal(reasonOf(ask(authorizer, writer, "records.create", target("finding", id("finding", 2)))), "subject-out-of-scope");
   assert.equal(reasonOf(ask(authorizer, writer, "records.create", target("intake-disposition", id("intake", 1)))), "type-out-of-scope");
   assert.equal(reasonOf(ask(authorizer, writer, "records.create", target("sealed-finding", id("finding", 1)))), "type-out-of-scope");
+});
+
+test("closed intake schemas agree with canonical validators on structural constraints", () => {
+  const ajv = new Ajv2020({ strict: true, ownProperties: true });
+  addFormats(ajv);
+  const schema = name => JSON.parse(readFileSync(new URL(`../schemas/${name}.v1.schema.json`, import.meta.url)));
+  ajv.addSchema(schema("finding"));
+  for (const [make, validate, invalid] of [
+    [disposition, validateIntakeDispositionRecord, [
+      disposition({ profile: "container" }), disposition({ scannerVersion: "a".repeat(129) }),
+      disposition({ policyDigest: DIGEST.toUpperCase() }),
+      disposition({ status: { ...disposition().status, archiveClass: "core" } }),
+      disposition({ status: { ...disposition().status, custodyState: "observed" } }),
+    ]],
+    [findingRecord, validateFindingRecord, [
+      findingBody(), findingRecord({}, { evidence: [] }),
+      findingRecord({}, { evidence: [id("revision", 201)] }),
+      findingRecord({}, { evidence: [id("evidence", 1), id("evidence", 1)] }),
+      findingRecord({}, { scope: { subject: { kind: "artifact", artifactId: "a" }, coverage: "All" } }),
+      findingRecord({}, { extra: true }), findingRecord({}, { assessedAt: "yesterday" }),
+    ]],
+  ]) {
+    const record = make();
+    const check = ajv.compile(schema(record.recordType + "-record"));
+    const parity = (value, expected) => {
+      assert.equal(check(value), expected, JSON.stringify(check.errors));
+      assert.equal(validate(value).valid, expected, JSON.stringify(value));
+    };
+    parity(record, true);
+    for (const key of Object.keys(record)) parity(without(record, key), false);
+    for (const value of [...invalid, make({ previousRevisionId: id("revision", 6) }),
+      make({ revisionId: record.revisionId + "\n" }), make({ manifest: { ...record.manifest, extra: true } }),
+      make({ manifest: without(record.manifest, "manifestRevisionId") })]) parity(value, false);
+    if (make === disposition) {
+      for (const intakeDisposition of canonical.INTAKE_DISPOSITIONS) {
+        parity(make({ status: { schemaVersion: "1", intakeDisposition }, scannerVersion: "A".repeat(128) }), true);
+      }
+    } else {
+      // Sibling equality needs the runtime validator.
+      const crossed = make({ findingId: id("finding", 2) });
+      assert.equal(check(crossed), true);
+      assert.equal(validate(crossed).valid, false);
+    }
+  }
+});
+
+test("finding evidence and basis follow the exact revision even when the head changes", () => {
+  const first = manifest();
+  const next = { ...laterManifest(), basis: "publisher-declared" };
+  const envelope = revision => findingRecord({ manifest: pinOf(revision) }, {
+    evidence: [revision.revisionId.replace(":revision:", ":evidence:")],
+  });
+  assert.deepEqual(setIssues([source(), first, next, envelope(first)]), []);
+  assert.deepEqual(setIssues([source(), first, next, envelope(next)]),
+    ["/3/manifest/manifestRevisionId consistency"]);
 });

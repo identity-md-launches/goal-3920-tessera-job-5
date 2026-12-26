@@ -57,11 +57,11 @@ export type {
   FindingTarget, IntegrityFindingResult, IntegrityMapping, PreservationIntegrityStatus, VerificationActivityId,
 } from "./finding.js";
 
-// Intake records v1 (./intake.ts). Both kinds are validated here through
-// validateCanonicalRecord, parseCanonicalRecord and validateRecordSet. Their
-// own validators, parsers and constants are the runtime exports of ./intake.js:
-// docs/contracts/records.md must name every runtime export of this module, and
-// the guide does not describe the intake records yet. Types add no runtime name.
+export {
+  INTAKE_MANIFEST_BASIS, INTAKE_PROFILES, INTAKE_RECORD_SCHEMA_VERSION, IntakeRecordValidationError,
+  POLICY_DIGEST_PATTERN, SCANNER_VERSION_PATTERN,
+  parseFindingRecord, parseIntakeDispositionRecord, validateFindingRecord, validateIntakeDispositionRecord,
+} from "./intake.js";
 export type {
   FindingRecord, IntakeContractName, IntakeDispositionRecord, IntakeId, IntakeManifestPin, IntakeProfile,
   IntakeRecord, IntakeStatus,
