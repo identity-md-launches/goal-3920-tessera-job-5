@@ -1,8 +1,8 @@
 /**
  * Bounded incremental SHA-256 (Job 1 digest logic, reusable).
  *
- * `createBoundedHash(byteLimit)` is the byte counter and digest that
- * `verifyArtifact` streams a file through, factored out so that any reader
+ * `createBoundedHash(byteLimit)` shares its byte counter and digest state
+ * machine with `verifyArtifact` via `bindBoundedHash`, so that any reader
  * holding bytes - a file stream, an archive member, an isolated inspection
  * process - can hash them as they arrive. It depends on `node:crypto` and
  * `node:util` only: no schema loading, no file I/O, no other Tessera module,
@@ -99,13 +99,26 @@ const typedArrayByteLength = Object.getOwnPropertyDescriptor(
  * a non-negative safe integer.
  */
 export function createBoundedHash(byteLimit: number): BoundedHash {
+  return bindBoundedHash(validateByteLimit(byteLimit), createHash("sha256"));
+}
+
+function validateByteLimit(byteLimit: number): number {
   if (typeof byteLimit !== "number" || !Number.isSafeInteger(byteLimit) || byteLimit < 0) {
     throw new BoundedHashError("invalid-limit", "byteLimit must be a non-negative safe integer");
   }
   // Normalize -0 so the limit reads back as plain zero.
-  const limit = byteLimit === 0 ? 0 : byteLimit;
+  return byteLimit === 0 ? 0 : byteLimit;
+}
 
-  let hash: Hash | null = createHash("sha256");
+/**
+ * Internal shared state machine. Takes exclusive ownership of a fresh SHA-256
+ * Hash: callers must not update, finalize or reuse it outside this wrapper.
+ * Isolated readers use the fixed-algorithm `createBoundedHash` factory above.
+ * @internal
+ */
+export function bindBoundedHash(byteLimit: number, digest: Hash): BoundedHash {
+  const limit = validateByteLimit(byteLimit);
+  let hash: Hash | null = digest;
   let bytesRead = 0;
   let exceeded = false;
   let finished = false;

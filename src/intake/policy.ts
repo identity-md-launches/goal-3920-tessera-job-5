@@ -90,7 +90,7 @@ export interface IntakeLimits {
   readonly maxEntries: number;
   /** A file at or below this size counts toward `maxSmallFiles` (small-file-count bomb defense). */
   readonly smallFileBytes: bigint;
-  /** Hard cap on the number of entries at or below `smallFileBytes`. */
+  /** Hard cap on the number of non-directory files at or below `smallFileBytes`. */
   readonly maxSmallFiles: number;
   /** Hard cap on the total bytes of tar/zip header and extra-field metadata read. */
   readonly maxMetadataBytes: bigint;
@@ -98,7 +98,9 @@ export interface IntakeLimits {
   readonly maxParsedHeaderBytes: bigint;
   /** Hard cap on bytes scanned per pickle file opcode stream. */
   readonly maxPickleScanBytes: bigint;
-  /** Hard cap on (sum of actual bytes read) / (sum of declared/compressed bytes) for a member; guards decompression bombs. */
+  /** Positive safe integer R. Readers enforce expanded <= compressed * R using bigint
+   * per compressed stream (zero input allows zero output). Package accounting
+   * separately checks actual <= max(1, declared) * R for compatibility. */
   readonly maxCompressionRatio: number;
   /** Hard cap on directory/archive nesting depth. */
   readonly maxNestingDepth: number;
@@ -123,27 +125,32 @@ export interface ByteScaledBudget {
   readonly maxMs: number;
 }
 
-function assertPositiveSafeInteger(name: string, value: number): void {
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new IntakeError("intake/limit-invalid", `${name} must be a positive safe integer`, { name, value });
+const MAX_TIMER_MS = 2 ** 31 - 1; // Larger Node delays become one millisecond.
+const MAX_ENTRIES = 10_000; // One private progress row per file at most.
+
+function assertInteger(name: string, value: number, max = Number.MAX_SAFE_INTEGER, min = 1): void {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new IntakeError("intake/limit-invalid", `${name} must be an integer in [${min}, ${max}]`, { name });
   }
 }
 
-function assertNonNegativeSafeInteger(name: string, value: number): void {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new IntakeError("intake/limit-invalid", `${name} must be a non-negative safe integer`, { name, value });
+function assertRecord(name: string, value: unknown): void {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new IntakeError("intake/limit-invalid", `${name} must be an object`, { name });
   }
 }
 
 function assertPositiveBigint(name: string, value: bigint, max: bigint = MAX_ACCOUNTABLE_BYTES): void {
   if (typeof value !== "bigint" || value < 1n || value > max) {
-    throw new IntakeError("intake/limit-invalid", `${name} must be a positive bigint at most ${max}`, { name, value: value.toString() });
+    throw new IntakeError("intake/limit-invalid", `${name} must be a positive bigint at most ${max}`, { name });
   }
 }
 
 function assertByteScaledBudget(name: string, budget: ByteScaledBudget): void {
-  assertPositiveSafeInteger(`${name}.baseMs`, budget.baseMs);
-  assertPositiveSafeInteger(`${name}.maxMs`, budget.maxMs);
+  assertRecord(name, budget);
+  const ceiling = name === "heap" ? Number.MAX_SAFE_INTEGER : MAX_TIMER_MS;
+  assertInteger(`${name}.baseMs`, budget.baseMs, ceiling);
+  assertInteger(`${name}.maxMs`, budget.maxMs, ceiling);
   assertPositiveBigint(`${name}.bytesPerMs`, budget.bytesPerMs);
   if (budget.maxMs < budget.baseMs) {
     throw new IntakeError("intake/limit-invalid", `${name}.maxMs must be at least ${name}.baseMs`, { name });
@@ -152,75 +159,45 @@ function assertByteScaledBudget(name: string, budget: ByteScaledBudget): void {
 
 /** Validate a caller-supplied limits object. Throws `intake/limit-invalid` on any out-of-range or malformed field. */
 export function assertValidLimits(limits: IntakeLimits): void {
+  assertRecord("limits", limits);
   assertPositiveBigint("maxFileBytes", limits.maxFileBytes);
   assertPositiveBigint("maxPackageBytes", limits.maxPackageBytes);
   if (limits.maxPackageBytes < limits.maxFileBytes) {
     throw new IntakeError("intake/limit-invalid", "maxPackageBytes must be at least maxFileBytes", {});
   }
-  assertPositiveSafeInteger("maxEntries", limits.maxEntries);
+  assertInteger("maxEntries", limits.maxEntries, MAX_ENTRIES);
   assertPositiveBigint("smallFileBytes", limits.smallFileBytes);
   // 0 is a valid, deny-by-default value: no small file is tolerated at all.
-  assertNonNegativeSafeInteger("maxSmallFiles", limits.maxSmallFiles);
+  assertInteger("maxSmallFiles", limits.maxSmallFiles, MAX_ENTRIES, 0);
   assertPositiveBigint("maxMetadataBytes", limits.maxMetadataBytes);
   assertPositiveBigint("maxParsedHeaderBytes", limits.maxParsedHeaderBytes);
   assertPositiveBigint("maxPickleScanBytes", limits.maxPickleScanBytes);
-  if (!Number.isFinite(limits.maxCompressionRatio) || limits.maxCompressionRatio < 1) {
-    throw new IntakeError("intake/limit-invalid", "maxCompressionRatio must be a finite number at least 1", {
-      value: limits.maxCompressionRatio,
-    });
-  }
-  assertPositiveSafeInteger("maxNestingDepth", limits.maxNestingDepth);
-  assertPositiveSafeInteger("maxPathBytes", limits.maxPathBytes);
-  assertPositiveSafeInteger("maxReadChunkBytes", limits.maxReadChunkBytes);
+  assertInteger("maxCompressionRatio", limits.maxCompressionRatio);
+  assertInteger("maxNestingDepth", limits.maxNestingDepth);
+  assertInteger("maxPathBytes", limits.maxPathBytes, 4096);
+  assertInteger("maxReadChunkBytes", limits.maxReadChunkBytes, 16 * Number(MiB));
   assertByteScaledBudget("time", limits.time);
   assertByteScaledBudget("inactivity", limits.inactivity);
   assertByteScaledBudget("heap", limits.heap);
-  assertPositiveSafeInteger("maxConcurrency", limits.maxConcurrency);
+  assertInteger("maxConcurrency", limits.maxConcurrency, 16);
 }
 
 /**
- * Default limits.
- *
- * Rationale:
- * - `maxFileBytes` / `maxPackageBytes`: the brief requires defaults of at
- *   least 1 TiB per file and 4 TiB per package to admit real large-model
- *   packages; these are exactly those floors.
- * - `maxEntries` (200_000) / `maxSmallFiles` (100_000) at `smallFileBytes`
- *   (4 KiB): bounds entry-count and small-file-count bombs (e.g. millions of
- *   empty files) independent of total byte size.
- * - `maxMetadataBytes` (64 MiB): tar/zip header and extra-field metadata is
- *   fully buffered for parsing; this bounds that buffer regardless of
- *   package size.
- * - `maxParsedHeaderBytes` (64 MiB): safetensors/GGUF declare their own
- *   header length; this caps how much of that declared length is trusted
- *   and parsed, well above any legitimate header.
- * - `maxPickleScanBytes` (256 MiB): pickle opcode scanning (never
- *   unpickling) is bounded per file so a hostile pickle cannot force
- *   unbounded opcode-stream work.
- * - `maxCompressionRatio` (100): a conservative bound on legitimate model
- *   weight compressibility; guards against zip/gzip bombs.
- * - `maxNestingDepth` (16): bounds archive-in-archive and directory nesting.
- * - `maxPathBytes` (4096): matches common filesystem path limits.
- * - `maxReadChunkBytes` (1 MiB): a reasonable streaming chunk size for
- *   incremental hashing with a bounded heap.
- * - `time` (30s base, +1ms per 8 MiB, capped at 6h) and `inactivity` (60s
- *   base, +1ms per 64 MiB of total progress, capped at 15 min) scale with
- *   declared package bytes so a 4 TiB package gets proportionally more
- *   budget than a small one, while the hard `maxMs` ceiling means a lie
- *   about size cannot buy unbounded time.
- * - `heap` reuses the same shape for a byte-valued budget: 256 MiB base,
- *   +1 byte per 256 declared package bytes, capped at 2 GiB per isolated
- *   child process — enough headroom for streaming/hashing state without
- *   ever approaching the size of the package itself.
- * - `maxConcurrency` (4): bounds how many isolated child processes one
- *   intake may run at once.
+ * Count directories against the progress capacity too, conservatively bounding
+ * traversal. Reserve a tighter count for cheap-to-create tiny files. Neither
+ * count guarantees a fit in Job 3's 256 KiB manifest; projection checks encoding.
+ * Allow five minutes for startup and per-entry work plus streaming at 50 MB/s
+ * end to end (including hashing and decoding). 4 TiB takes about 24.5 hours
+ * on this allowance, below the 36-hour cap. Idle and heap saturate independently.
+ * Chunk and worker overrides allow tuning while bounding a single read to
+ * 1/16 of the default base heap and fan-out to four times the default.
  */
 export const DEFAULT_INTAKE_LIMITS: IntakeLimits = Object.freeze({
   maxFileBytes: TiB,
   maxPackageBytes: 4n * TiB,
-  maxEntries: 200_000,
+  maxEntries: MAX_ENTRIES,
   smallFileBytes: 4n * KiB,
-  maxSmallFiles: 100_000,
+  maxSmallFiles: 5_000,
   maxMetadataBytes: 64n * MiB,
   maxParsedHeaderBytes: 64n * MiB,
   maxPickleScanBytes: 256n * MiB,
@@ -228,7 +205,7 @@ export const DEFAULT_INTAKE_LIMITS: IntakeLimits = Object.freeze({
   maxNestingDepth: 16,
   maxPathBytes: 4096,
   maxReadChunkBytes: 1_048_576,
-  time: Object.freeze({ baseMs: 30_000, bytesPerMs: 8n * MiB, maxMs: 6 * 60 * 60 * 1000 }),
+  time: Object.freeze({ baseMs: 300_000, bytesPerMs: 50_000n, maxMs: 36 * 60 * 60 * 1000 }),
   inactivity: Object.freeze({ baseMs: 60_000, bytesPerMs: 64n * MiB, maxMs: 15 * 60 * 1000 }),
   heap: Object.freeze({ baseMs: 256 * Number(MiB), bytesPerMs: 256n, maxMs: 2048 * Number(MiB) }),
   maxConcurrency: 4,
@@ -240,36 +217,33 @@ export const DEFAULT_INTAKE_LIMITS: IntakeLimits = Object.freeze({
  * result is narrowed to a safe integer number of milliseconds.
  */
 export function evaluateTimeBudgetMs(budget: ByteScaledBudget, totalBytes: bigint): number {
-  if (totalBytes < 0n) throw new IntakeError("intake/counter-overflow", "totalBytes must not be negative", {});
-  const scaled = BigInt(budget.baseMs) + ceilDiv(totalBytes, budget.bytesPerMs);
-  const capped = scaled > BigInt(budget.maxMs) ? BigInt(budget.maxMs) : scaled;
-  return Number(capped);
+  return Number(evaluateBudget("time", budget, totalBytes));
 }
 
-/**
- * Evaluate a byte-scaled heap budget in bytes for a package of `totalBytes`.
- * `budget.baseMs` is reused as the base byte count and `budget.maxMs` as the
- * hard byte ceiling (0 means "no scaling beyond the base"), keeping the same
- * `ByteScaledBudget` shape for every scaled resource.
- */
+/** The heap reuses baseMs and maxMs as byte counts, independent of Node's timer limit. */
 export function evaluateHeapBudgetBytes(budget: ByteScaledBudget, totalBytes: bigint): bigint {
-  if (totalBytes < 0n) throw new IntakeError("intake/counter-overflow", "totalBytes must not be negative", {});
-  const base = BigInt(budget.baseMs);
-  const scaled = base + ceilDiv(totalBytes, budget.bytesPerMs);
-  const ceiling = budget.maxMs > 0 ? BigInt(budget.maxMs) : scaled;
+  return evaluateBudget("heap", budget, totalBytes);
+}
+
+function evaluateBudget(name: "time" | "heap", budget: ByteScaledBudget, totalBytes: bigint): bigint {
+  assertByteScaledBudget(name, budget);
+  assertByteCount(totalBytes);
+  const scaled = BigInt(budget.baseMs) + (totalBytes + budget.bytesPerMs - 1n) / budget.bytesPerMs;
+  const ceiling = BigInt(budget.maxMs);
   return scaled > ceiling ? ceiling : scaled;
 }
 
-function ceilDiv(numerator: bigint, denominator: bigint): bigint {
-  if (denominator <= 0n) throw new IntakeError("intake/limit-invalid", "bytesPerMs must be positive", {});
-  return (numerator + denominator - 1n) / denominator;
+function assertByteCount(value: bigint): void {
+  if (typeof value !== "bigint" || value < 0n) {
+    throw new IntakeError("intake/counter-overflow", "byte count must be a non-negative bigint");
+  }
 }
 
 /** Overflow-safe running totals for one package intake, checked against `IntakeLimits` as entries are observed. */
 export interface PackageAccounting {
   /** Record one observed entry. Throws an `IntakeError` the instant any limit is exceeded. */
   addEntry(entry: { readonly path: string; readonly declaredBytes: bigint; readonly isDirectory?: boolean }): void;
-  /** Record additional actual (post-decompression) bytes read for compression-ratio accounting. Throws on ratio or size overflow. */
+  /** Record additional actual (post-decompression) bytes read against package and declared expansion limits. Throws on ratio or size overflow. */
   addActualBytes(actualBytes: bigint): void;
   /** Record metadata bytes consumed (tar/zip headers, extra fields). Throws `intake/metadata-too-large` past the cap. */
   addMetadataBytes(metadataBytes: bigint): void;
@@ -281,7 +255,7 @@ export interface PackageAccounting {
 }
 
 function addBoundedBigint(current: bigint, delta: bigint, max: bigint, code: IntakeErrorCode, message: string): bigint {
-  if (delta < 0n) throw new IntakeError("intake/counter-overflow", "a byte delta must not be negative", {});
+  assertByteCount(delta);
   const next = current + delta;
   if (next > max) throw new IntakeError(code, message, { total: next > MAX_ACCOUNTABLE_BYTES ? "overflow" : next.toString() });
   return next;
@@ -298,9 +272,7 @@ export function createPackageAccounting(limits: IntakeLimits): PackageAccounting
 
   return {
     addEntry(entry) {
-      if (entry.declaredBytes < 0n) {
-        throw new IntakeError("intake/counter-overflow", "declaredBytes must not be negative", { path: entry.path });
-      }
+      assertByteCount(entry.declaredBytes);
       if (entry.declaredBytes > limits.maxFileBytes) {
         throw new IntakeError("intake/entry-too-large", "entry exceeds maxFileBytes", {
           path: entry.path, declaredBytes: entry.declaredBytes.toString(), limit: limits.maxFileBytes.toString(),
@@ -309,29 +281,31 @@ export function createPackageAccounting(limits: IntakeLimits): PackageAccounting
       if (entryCount + 1 > limits.maxEntries) {
         throw new IntakeError("intake/too-many-entries", "package exceeds maxEntries", { limit: limits.maxEntries });
       }
-      entryCount += 1;
-      totalDeclaredBytes = addBoundedBigint(
+      const declared = addBoundedBigint(
         totalDeclaredBytes, entry.declaredBytes, limits.maxPackageBytes,
         "intake/package-too-large", "package exceeds maxPackageBytes",
       );
       if (!entry.isDirectory && entry.declaredBytes <= limits.smallFileBytes) {
-        smallFileCount += 1;
-        if (smallFileCount > limits.maxSmallFiles) {
+        if (smallFileCount >= limits.maxSmallFiles) {
           throw new IntakeError("intake/too-many-small-files", "package exceeds maxSmallFiles", { limit: limits.maxSmallFiles });
         }
+        smallFileCount += 1;
       }
+      entryCount += 1;
+      totalDeclaredBytes = declared;
     },
     addActualBytes(actualBytes) {
-      totalActualBytes = addBoundedBigint(
-        totalActualBytes, actualBytes, MAX_ACCOUNTABLE_BYTES,
-        "intake/counter-overflow", "actual bytes accounting overflowed",
+      const actual = addBoundedBigint(
+        totalActualBytes, actualBytes, limits.maxPackageBytes,
+        "intake/package-too-large", "actual bytes exceed maxPackageBytes",
       );
       const denominator = totalDeclaredBytes > 0n ? totalDeclaredBytes : 1n;
-      if (totalActualBytes > denominator * BigInt(Math.ceil(limits.maxCompressionRatio))) {
+      if (actual > denominator * BigInt(limits.maxCompressionRatio)) {
         throw new IntakeError("intake/compression-ratio", "observed expansion exceeds maxCompressionRatio", {
-          actualBytes: totalActualBytes.toString(), declaredBytes: totalDeclaredBytes.toString(), limit: limits.maxCompressionRatio,
+          actualBytes: actual.toString(), declaredBytes: totalDeclaredBytes.toString(), limit: limits.maxCompressionRatio,
         });
       }
+      totalActualBytes = actual;
     },
     addMetadataBytes(metadataBytes) {
       totalMetadataBytes = addBoundedBigint(
@@ -349,7 +323,7 @@ export function createPackageAccounting(limits: IntakeLimits): PackageAccounting
 
 /** Check a declared header length (safetensors/GGUF) against `maxParsedHeaderBytes` before any parsing. */
 export function checkHeaderBytes(limits: IntakeLimits, declaredHeaderBytes: bigint): void {
-  if (declaredHeaderBytes < 0n) throw new IntakeError("intake/counter-overflow", "declaredHeaderBytes must not be negative", {});
+  assertByteCount(declaredHeaderBytes);
   if (declaredHeaderBytes > limits.maxParsedHeaderBytes) {
     throw new IntakeError("intake/header-too-large", "declared header exceeds maxParsedHeaderBytes", {
       declaredHeaderBytes: declaredHeaderBytes.toString(), limit: limits.maxParsedHeaderBytes.toString(),

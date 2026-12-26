@@ -388,14 +388,23 @@ test("AC-13 across the split: the verifier's only digest is the primitive's node
   const verifier = strip(readFileSync(path.join(ROOT, "src/verify/index.ts"), "utf8"));
   const primitive = strip(readFileSync(path.join(ROOT, "src/verify/sha256.ts"), "utf8"));
 
-  // Code, not comments: the verifier hashes through the primitive and has no
-  // other route to a digest; the primitive is the one createHash call site.
-  assert.match(verifier, /import \{ createBoundedHash \} from "\.\/sha256\.js";/);
-  assert.match(verifier, /createBoundedHash\(byteLength\)/);
+  // Both entry points hand their one fresh SHA-256 to the same state machine.
+  // Check executable code after stripping comments, including the stream's
+  // update/finalization route, so a comment cannot satisfy upstream AC-13.
+  assert.match(verifier, /import \{ createHash \} from "node:crypto";/);
+  assert.match(verifier, /import \{ bindBoundedHash \} from "\.\/sha256\.js";/);
+  assert.match(verifier, /const hash = bindBoundedHash\(byteLength, createHash\("sha256"\)\);/);
+  assert.equal(verifier.match(/\bcreateHash\(/g).length, 1);
+  assert.match(verifier, /if \(!hash\.update\(buffer\)\) stream\.destroy\(\);/);
+  assert.match(verifier, /digest: exceeded \? null : hash\.finish\(\)/);
   assert.match(verifier, /createReadStream/);
-  assert.doesNotMatch(verifier, /node:crypto|createHash|createHmac|subtle|readFileSync/);
-  assert.equal(primitive.match(/createHash\(/g).length, 1);
-  assert.match(primitive, /createHash\("sha256"\)/);
+  assert.doesNotMatch(verifier, /createBoundedHash|createHmac|subtle|readFileSync|\.digest\(/);
+  assert.match(primitive, /export function createBoundedHash\(byteLimit: number\): BoundedHash \{\s*return bindBoundedHash\(validateByteLimit\(byteLimit\), createHash\("sha256"\)\);\s*\}/);
+  assert.match(primitive, /export function bindBoundedHash\(byteLimit: number, digest: Hash\): BoundedHash/);
+  assert.match(primitive, /let hash: Hash \| null = digest;/);
+  assert.equal(primitive.match(/\bcreateHash\(/g).length, 1);
+  assert.equal(primitive.match(/\bhash\.update\(chunk\)/g).length, 1);
+  assert.equal(primitive.match(/\bhash\.digest\("hex"\)/g).length, 1);
   assert.doesNotMatch(primitive, /node:fs|\.\.\/|readFile|createReadStream/);
 });
 

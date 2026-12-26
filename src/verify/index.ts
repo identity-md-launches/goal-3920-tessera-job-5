@@ -28,6 +28,7 @@
  * are independent facts throughout: this module never derives one from the
  * other or merges distinct identities that happen to share bytes (AC-9).
  */
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import {
   SCHEMA_VERSION,
@@ -39,7 +40,7 @@ import {
   type VerificationResult,
 } from "../contracts/index.js";
 import { TOOL_ID } from "../version.js";
-import { createBoundedHash } from "./sha256.js";
+import { bindBoundedHash } from "./sha256.js";
 
 /** Fixed read-buffer size; bounds memory regardless of file size. */
 export const DEFAULT_CHUNK_SIZE = 64 * 1024;
@@ -170,11 +171,9 @@ interface StreamFailure {
 
 function hashBoundedStream(filePath: string, byteLength: number, chunkSize: number): Promise<StreamOutcome> {
   return new Promise((resolve, reject) => {
-    // The digest is node:crypto's createHash("sha256"), created and owned by
-    // the bounded hash in ./sha256.ts; this module no longer calls it itself.
     // The reference schema bounds byteLength to a non-negative safe integer,
     // which is exactly what the bounded hash accepts as its limit.
-    const hash = createBoundedHash(byteLength);
+    const hash = bindBoundedHash(byteLength, createHash("sha256"));
     let settled = false;
     const stream = createReadStream(filePath, { highWaterMark: chunkSize });
 

@@ -8,7 +8,7 @@
  * process needs to load any schema or persistence code to satisfy it.
  */
 
-import type { IntakeError, IntakeLimits } from "./policy.js";
+import type { IntakeLimits } from "./policy.js";
 import type { ValidatedPath } from "./paths.js";
 
 /** Cooperative cancellation, checked between bounded units of work. Never used to force-kill a thread. */
@@ -150,6 +150,58 @@ export interface ChunkFedScanner<TResult> {
 /** The isolation profile a result was produced under. Only `"process"` exists today; new values must be additive. */
 export type IsolationProfile = "process";
 
+/** The phases a file passes through while it is inspected. */
+export type InspectionPhase = IntakeProgress["phase"];
+
+/** How far the inspection of one file has got. Paths are relative and NFC; counts are non-negative safe integers. */
+export interface InspectionProgressEvent {
+  readonly type: "progress";
+  readonly path: string;
+  readonly declaredBytes: number;
+  readonly bytesRead: number;
+  readonly phase: InspectionPhase;
+}
+
+/** Everything observed about one file. `incomplete` means a scan stopped early; the hash always covers the whole file. */
+export interface InspectedFile {
+  readonly path: string;
+  readonly size: number;
+  readonly sha256: string;
+  readonly findings: readonly IntakeScanFinding[];
+  readonly incomplete: boolean;
+}
+
+export interface InspectionFileEvent {
+  readonly type: "file";
+  readonly file: InspectedFile;
+}
+
+/**
+ * The one terminal event. `reason` is a fixed code, present exactly when the
+ * outcome is `rejected`. It is delivered only once the isolated inspection has
+ * also shut down cleanly, so a consumer that saw it holds a complete result.
+ */
+export interface InspectionEndEvent {
+  readonly type: "end";
+  readonly outcome: "observed" | "rejected";
+  readonly reason?: string;
+}
+
+export type InspectionEvent = InspectionProgressEvent | InspectionFileEvent | InspectionEndEvent;
+
+/** Receives events one at a time and in order. The next event is not read until the returned promise settles. */
+export type InspectionEventSink = (event: InspectionEvent) => Promise<void> | void;
+
+/** The single input an inspection may read. */
+export interface InspectionInput {
+  /** Absolute, already-resolved path: no links, `.`/`..` segments or wildcards. */
+  readonly path: string;
+  readonly kind: "directory" | "file";
+  /** Total bytes when known. Budgets scale from it at once; otherwise they scale with the bytes actually observed. */
+  readonly totalBytes?: bigint;
+}
+
+/** Ceilings for one inspection. They only ever tighten what the policy and the profile's own hard caps allow. */
 export interface IsolationBudgets {
   readonly timeMs: number;
   readonly inactivityMs: number;
@@ -157,25 +209,62 @@ export interface IsolationBudgets {
   readonly maxConcurrency: number;
 }
 
-export interface IsolationResult<T> {
-  readonly profile: IsolationProfile;
-  readonly outcome: "completed" | "cancelled" | "budget-exceeded" | "crashed";
-  readonly value?: T;
-  readonly error?: IntakeError;
+/**
+ * The one job an isolation profile performs: inspect `input` under `policy`.
+ * It names no code. What runs is fixed by the profile, never by the caller.
+ */
+export interface InspectionJob {
+  readonly input: InspectionInput;
+  readonly policy: IntakeLimits;
+  readonly budgets: IsolationBudgets;
+  readonly cancellation?: AbortSignal;
 }
 
+/** Why an inspection produced no result. Fixed codes; never paths, content or system messages. */
+export type IsolationFailureCode =
+  /* refused: the input was never inspected */
+  | "job-invalid"
+  | "input-unavailable"
+  | "grant-ambiguous"
+  | "grant-overbroad"
+  | "concurrency-exhausted"
+  | "runtime-unavailable"
+  /* cancelled */
+  | "cancelled"
+  /* budget-exceeded */
+  | "time-exceeded"
+  | "inactivity-exceeded"
+  | "heap-exceeded"
+  | "delivery-timeout"
+  /* crashed */
+  | "start-failed"
+  | "isolation-unverified"
+  | "protocol-violation"
+  | "terminal-missing"
+  | "unclean-exit"
+  | "exit-timeout"
+  | "delivery-failed";
+
+export type IsolationResult =
+  | {
+      readonly profile: IsolationProfile;
+      readonly outcome: "completed";
+      readonly value: InspectionEndEvent;
+    }
+  | {
+      readonly profile: IsolationProfile;
+      readonly outcome: "refused" | "cancelled" | "budget-exceeded" | "crashed";
+      readonly code: IsolationFailureCode;
+    };
+
 /**
- * Runs `task` in a short-lived, isolated Node child process with read-only
- * access to the input alone and nothing passed down from the parent beyond
- * `task`'s own serializable arguments. Always cleans up the child, even on
- * cancellation, crash or budget exhaustion. A single implementation (the
- * `"process"` profile) exists; this interface exists so a future profile
- * never changes call sites.
+ * Runs one inspection isolated from the caller, with read-only access to the
+ * input alone and nothing else passed down. Never throws for a failed
+ * inspection, and always cleans up before it resolves. Events delivered before
+ * a result other than `completed` are partial and must be discarded. A run
+ * that finds no free slot is refused, not queued. One implementation (the
+ * `"process"` profile) exists; call sites depend only on this interface.
  */
 export interface IsolationRunner {
-  run<Args, T>(
-    task: { readonly modulePath: string; readonly exportName: string; readonly args: Args },
-    budgets: IsolationBudgets,
-    token?: CancellationToken,
-  ): Promise<IsolationResult<T>>;
+  run(job: InspectionJob, onEvent: InspectionEventSink): Promise<IsolationResult>;
 }
