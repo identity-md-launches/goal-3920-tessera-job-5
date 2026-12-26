@@ -1,0 +1,148 @@
+{
+  "parent": "86e7ba12c6bd4057a53b194c7a877e80388a013b",
+  "parentTree": "87f89ed261525a1aa09eb04481d973a49747c42a",
+  "overlay": "425f1cf906042a82c301a73211f6321dd4a55005",
+  "commit": "41a02ec5fda9b0248a7d3d2904387fc5bb0bc505",
+  "tree": "1c739cfa7678280ffb2637073f88ca61cb54e3c8",
+  "ref": "refs/heads/intake-job5",
+  "paths": [
+    "docs/contracts/records.md",
+    "docs/intake.md",
+    "schemas/finding-record.v1.schema.json",
+    "schemas/intake-disposition-record.v1.schema.json",
+    "scripts/test-postgres.mjs",
+    "src/contracts/canonical/index.ts",
+    "src/contracts/canonical/intake.ts",
+    "src/contracts/canonical/record-set.ts",
+    "src/contracts/canonical/records.ts",
+    "src/intake/child.ts",
+    "src/intake/gguf.ts",
+    "src/intake/identity.ts",
+    "src/intake/index.ts",
+    "src/intake/input.ts",
+    "src/intake/inspection.ts",
+    "src/intake/paths.ts",
+    "src/intake/pickle.ts",
+    "src/intake/policy.ts",
+    "src/intake/ports.ts",
+    "src/intake/process-protocol.ts",
+    "src/intake/process.ts",
+    "src/intake/projection.ts",
+    "src/intake/publication.ts",
+    "src/intake/release.ts",
+    "src/intake/safetensors.ts",
+    "src/intake/service.ts",
+    "src/intake/session.ts",
+    "src/intake/tar.ts",
+    "src/intake/zip.ts",
+    "src/persistence/authz.ts",
+    "src/persistence/contracts.ts",
+    "src/persistence/intake-state.ts",
+    "src/persistence/memory-store.ts",
+    "src/persistence/operations.ts",
+    "src/persistence/postgres/index.ts",
+    "src/persistence/postgres/intake-state.ts",
+    "src/persistence/postgres/migrations.ts",
+    "src/persistence/references.ts",
+    "src/persistence/validation.ts",
+    "src/verify/index.ts",
+    "src/verify/sha256.ts",
+    "test/intake-adapters.test.mjs",
+    "test/intake-child.test.mjs",
+    "test/intake-gguf.test.mjs",
+    "test/intake-hash.test.mjs",
+    "test/intake-hostile.test.mjs",
+    "test/intake-identity.test.mjs",
+    "test/intake-input.test.mjs",
+    "test/intake-inspection.test.mjs",
+    "test/intake-leases.test.mjs",
+    "test/intake-limits.test.mjs",
+    "test/intake-operations.test.mjs",
+    "test/intake-pickle.test.mjs",
+    "test/intake-policy.test.mjs",
+    "test/intake-privacy.test.mjs",
+    "test/intake-private.test.mjs",
+    "test/intake-process.test.mjs",
+    "test/intake-projection.test.mjs",
+    "test/intake-publication.test.mjs",
+    "test/intake-records.test.mjs",
+    "test/intake-release.test.mjs",
+    "test/intake-safetensors.test.mjs",
+    "test/intake-session.test.mjs",
+    "test/intake-sparse.test.mjs",
+    "test/intake-tar.test.mjs",
+    "test/intake-zip.test.mjs",
+    "test/support/intake-adapters.mjs",
+    "test/support/intake-hostile.mjs",
+    "test/support/intake-privacy.mjs",
+    "test/support/intake-sparse.mjs"
+  ],
+  "digests": {
+    "Tessera.bundle": "4ae9677c276903bd35ef4cb8a62ec81cdfc33ac205373e8cb3bf374ea3a0da69",
+    "Tessera.patch": "8200f3607a171032c9305d5d5668ab8b34ccaa52d6db33492331be78562a2384"
+  },
+  "checks": {
+    "fetchedTree": "1c739cfa7678280ffb2637073f88ca61cb54e3c8",
+    "patchTree": "1c739cfa7678280ffb2637073f88ca61cb54e3c8",
+    "mailCommit": "41a02ec5fda9b0248a7d3d2904387fc5bb0bc505",
+    "commitCount": 1,
+    "commands": [
+      {
+        "command": "sha256sum -c SHA256SUMS",
+        "exitCode": 0
+      },
+      {
+        "command": "git bundle verify delivery/Tessera.bundle",
+        "exitCode": 0
+      },
+      {
+        "command": "git fetch delivery/Tessera.bundle refs/heads/intake-job5",
+        "exitCode": 0
+      },
+      {
+        "command": "git checkout --detach FETCH_HEAD",
+        "exitCode": 0
+      },
+      {
+        "command": "git apply --index --check delivery/Tessera.patch",
+        "exitCode": 0
+      },
+      {
+        "command": "git apply --index delivery/Tessera.patch",
+        "exitCode": 0
+      },
+      {
+        "command": "git am --committer-date-is-author-date delivery/Tessera.patch",
+        "exitCode": 0
+      },
+      {
+        "command": "npm run install:offline",
+        "exitCode": 0
+      },
+      {
+        "command": "npm run build",
+        "exitCode": 0
+      },
+      {
+        "command": "node --test test/intake-*.test.mjs",
+        "exitCode": 0,
+        "tests": 698,
+        "suites": 21,
+        "passed": 698,
+        "failed": 0,
+        "skipped": 0
+      }
+    ],
+    "whitespace": {
+      "command": "git diff --cached --check",
+      "exitCode": 2,
+      "warnings": [
+        "src/intake/tar.ts:456: new blank line at EOF",
+        "src/persistence/postgres/intake-state.ts:138: new blank line at EOF"
+      ]
+    },
+    "node": "24.21.0",
+    "npm": "11.19.0",
+    "context": "Checksums in delivery. Git paths shown relative to project, using separate clean pinned checkouts for fetch, apply and am. Mail replay used the commit author as committer. Install, build and focused tests ran on fetched HEAD."
+  }
+}
