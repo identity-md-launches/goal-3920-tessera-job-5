@@ -1,15 +1,21 @@
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { crc32, createInflateRaw } from "node:zlib";
-import { validateEntryPath } from "./paths.js";
+import { PathRegistry, validateEntryPath } from "./paths.js";
 import { createPackageAccounting, IntakeError, type IntakeLimits, type PackageAccounting } from "./policy.js";
 import type { BoundedByteStream, CancellationToken, ReadZip, SizedRandomAccessSource } from "./ports.js";
 
 const U32 = 0xffffffff;
 const BLOCK = 64 * 1024;
 
+/** A malformed, inconsistent or unsupported archive is a rejection with a stable code. */
 function check(ok: unknown, detail: string): asserts ok {
-  if (!ok) throw new Error(`Invalid or unsupported ZIP: ${detail}`);
+  if (!ok) throw new IntakeError("intake/path-ambiguous", `Invalid or unsupported ZIP: ${detail}`);
+}
+
+/** A source that changes or breaks its read contract is not an archive defect: it carries no intake code. */
+function stable(ok: unknown, detail: string): asserts ok {
+  if (!ok) throw new Error(`Intake input changed during inspection: ZIP ${detail}`);
 }
 
 interface Reader {
@@ -18,6 +24,7 @@ interface Reader {
   limits: IntakeLimits;
   accounting: PackageAccounting;
   chunk: number;
+  registry: PathRegistry;
   read(position: bigint, length: number, token?: CancellationToken): Promise<Buffer>;
   ratio(plain: bigint, compressed: bigint): void;
 }
@@ -25,16 +32,14 @@ interface Reader {
 function reader(source: SizedRandomAccessSource, limits: IntakeLimits, token?: CancellationToken): Reader {
   const accounting = createPackageAccounting(limits);
   const size = source.sizeBytes;
-  const assertUnchanged = () => check(source.sizeBytes === size, "changed source size");
+  const assertUnchanged = () => stable(source.sizeBytes === size, "changed source size");
   const chunk = Math.min(BLOCK, limits.maxReadChunkBytes);
-  // A finite double >= 1 has at most 52 fractional bits.
-  const scale = 1n << 52n;
-  const ratio = limits.maxCompressionRatio;
-  const factor = Number.isInteger(ratio) ? BigInt(ratio) * scale : BigInt(ratio * Number(scale));
+  // The policy admits positive safe integers only (createPackageAccounting validated it above).
+  const factor = BigInt(limits.maxCompressionRatio);
   return {
-    size, limits, accounting, chunk, assertUnchanged,
+    size, limits, accounting, chunk, assertUnchanged, registry: new PathRegistry(),
     ratio(plain, compressed) {
-      if (plain * scale > compressed * factor) {
+      if (plain > compressed * factor) {
         throw new IntakeError("intake/compression-ratio", "ZIP expansion exceeds maxCompressionRatio", {});
       }
     },
@@ -49,7 +54,7 @@ function reader(source: SizedRandomAccessSource, limits: IntakeLimits, token?: C
         token?.throwIfCancelled();
         local?.throwIfCancelled();
         assertUnchanged();
-        check(part.length > 0 && part.length <= n, "short or oversized read");
+        stable(part.length > 0 && part.length <= n, "short or oversized read");
         data.set(part, done);
         done += part.length;
       }
@@ -183,6 +188,8 @@ async function central(r: Reader, at: bigint, end: bigint) {
   check(!directory || (plain === 0n && crc === 0), "nonempty directory");
   check(method !== 0 || plain === compressed, "stored sizes differ");
   r.accounting.addEntry({ path: path.raw, declaredBytes: plain, isDirectory: directory });
+  // Names colliding after NFC, and file/directory clashes, end the intake before any payload is read.
+  if (directory) r.registry.registerDirectory(path); else r.registry.register(path);
   r.ratio(plain, compressed);
   return { next, offset, plain, compressed, crc, flags, method, directory, raw: path.raw,
     wide: sizes.includes(U32), version: h.readUInt16LE(6), time: h.readUInt32LE(12), start: 0n };
@@ -291,6 +298,14 @@ function streamFor(r: Reader, e: Entry, previous: bigint, parent?: CancellationT
       check(!inflate || BigInt(inflate.bytesWritten) === e.compressed, "unused compressed bytes");
       check(actual === e.plain && crc === e.crc, "output size or CRC mismatch");
       complete = true;
+    } catch (error) {
+      // Corrupt, truncated or over-long deflate data is an archive defect; anything else passes through.
+      const code = (error as { code?: unknown } | null)?.code;
+      if (!(error instanceof IntakeError) && typeof code === "string" &&
+          (code.startsWith("Z_") || code === "ERR_TRAILING_JUNK_AFTER_STREAM_END")) {
+        check(false, "corrupt or truncated deflate data");
+      }
+      throw error;
     } finally {
       stop?.();
       await pumping?.catch(() => {});

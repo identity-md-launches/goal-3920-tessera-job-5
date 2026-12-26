@@ -174,11 +174,27 @@ test("refuses undecodable bytes and special entries without following them", asy
   await writeFile(bad, "");
   await assert.rejects(collect(root), { code: "intake/path-invalid-utf8" });
   await rm(bad);
+  const rejected = { code: "intake/special-file-rejected" };
+  // A character device exists on every POSIX host and needs no privilege to name.
+  await assert.rejects(withInput("/dev/null", limits, unexpected), rejected);
+  await assert.rejects(collect("/dev/null"), rejected);
   const socket = join(root, "s");
-  const server = createServer().listen(socket.length < 100 ? socket : relative(process.cwd(), socket));
-  await once(server, "listening");
+  const server = createServer();
+  const outcome = Promise.race([once(server, "listening"), once(server, "error").then(([error]) => error)]);
+  let failure;
   try {
-    const rejected = { code: "intake/special-file-rejected" };
+    server.listen(socket.length < 100 ? socket : relative(process.cwd(), socket));
+    failure = await outcome;
+  } catch (error) {
+    failure = error;
+  }
+  if (failure instanceof Error) {
+    // Some sandboxes forbid binding a socket at all; the device checks above still ran.
+    assert.ok(["EPERM", "EACCES"].includes(failure.code), failure.message);
+    t.diagnostic("socket fixture unavailable: " + failure.code);
+    return;
+  }
+  try {
     await assert.rejects(collect(root), rejected);
     await assert.rejects(withInput(socket, limits, unexpected), rejected);
   } finally {
@@ -340,4 +356,44 @@ test("gzip probe rejects an unterminated optional name within a fixed prefix", a
   body[3] = 8;
   await writeFile(path, Buffer.concat([body.subarray(0, 10), Buffer.alloc(65536, 97), Buffer.from([0]), body.subarray(10)]));
   await assert.rejects(withInput(path, limits, unexpected), e => e.code !== "ERR_ASSERTION");
+});
+
+test("names equal after NFC, and exact depth and small-file limits, end a directory walk early", async t => {
+  const root = await fixture(t);
+  await mkdir(join(root, "a", "b"), { recursive: true });
+  await writeFile(join(root, "a", "b", "c"), "x");
+  const exact = { maxNestingDepth: 3, maxSmallFiles: 1, smallFileBytes: 1n, maxEntries: 3 };
+  assert.equal((await collect(root, exact)).length, 3);
+  for (const [key, code] of [["maxNestingDepth", "nesting-too-deep"], ["maxSmallFiles", "too-many-small-files"], ["maxEntries", "too-many-entries"]]) {
+    await assert.rejects(collect(root, { ...exact, [key]: exact[key] - 1 }), { code: "intake/" + code });
+  }
+  const twins = await fixture(t);
+  await writeFile(join(twins, "\u00e9"), "composed");
+  await writeFile(join(twins, "e\u0301"), "decomposed");
+  let opened = 0;
+  await assert.rejects(async () => {
+    for await (const member of readDirectory(twins, limits)) { opened++; await drain(member); }
+  }, { code: "intake/path-collision" });
+  assert.equal(opened, 1);
+});
+
+test("unsupported and corrupt archives are coded rejections, a failing source is not", async t => {
+  const path = join(await fixture(t), "archive");
+  const corrupt = gzipSync(tar());
+  corrupt.fill(0xff, 10, 40);
+  for (const bytes of [Buffer.alloc(0), Buffer.from("unknown"), gzipSync("plain"), Buffer.from([31, 139]), corrupt]) {
+    await writeFile(path, bytes);
+    await assert.rejects(withInput(path, limits, unexpected), { code: "intake/path-ambiguous" });
+  }
+  await writeFile(path, gzipSync(tar()));
+  const file = await open(path);
+  const proto = Object.getPrototypeOf(file);
+  await file.close();
+  const read = proto.read;
+  let calls = 0;
+  t.mock.method(proto, "read", function (...args) {
+    if (++calls > 1) return Promise.resolve({ bytesRead: 0 });
+    return read.apply(this, args);
+  });
+  await assert.rejects(withInput(path, limits, unexpected), /changed/);
 });

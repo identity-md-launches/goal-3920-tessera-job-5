@@ -181,14 +181,27 @@ test("CRC, actual lengths, truncated deflate, junk inside and outside member", a
   await assert.rejects(collect(cat(bytes, Buffer.of(0))));
 });
 
-test("exact declared and consumed ratio succeeds, below it fails before payload", async () => {
-  const data = "a".repeat(63);
-  const ratio = data.length / deflateRawSync(data).length;
+test("exact integer declared and consumed ratio succeeds, one below fails before payload", async () => {
+  // The policy admits integer ratios only: find a payload whose size is an exact multiple of its deflate size.
+  let data, packed, ratio;
+  for (let n = 64; n <= 4096 && !data; n++) {
+    const candidate = "a".repeat(n);
+    const length = deflateRawSync(candidate).length;
+    if (n % length === 0 && n / length >= 2) [data, packed, ratio] = [candidate, length, n / length];
+  }
+  assert.ok(data, "no payload with an integer deflate ratio");
+  assert.ok(Number.isSafeInteger(ratio));
   const bytes = archive([{ method: 8, data }]);
   assert.deepEqual(await collect(bytes, { maxCompressionRatio: ratio }), [["a", "file", data]]);
   const input = source(bytes);
-  await assert.rejects(collect(input, { maxCompressionRatio: ratio - 0.01 }), { code: "intake/compression-ratio" });
-  assert.ok(input.reads.every(([at, n]) => at + n <= 31 || at >= 31 + deflateRawSync(data).length));
+  await assert.rejects(collect(input, { maxCompressionRatio: ratio - 1 }), { code: "intake/compression-ratio" });
+  assert.ok(input.reads.every(([at, n]) => at + n <= 31 || at >= 31 + packed));
+  for (const bad of [ratio + 0.5, 0, -1, Infinity, NaN, 2 ** 53]) {
+    await assert.rejects(collect(bytes, { maxCompressionRatio: bad }), { code: "intake/limit-invalid" });
+  }
+  // A stored member is exactly 1:1, the smallest ratio the policy can express.
+  assert.deepEqual(await collect(archive([{}]), { maxCompressionRatio: 1 }), [["a", "file", "hello"]]);
+  await assert.rejects(collect(bytes, { maxCompressionRatio: 1 }), { code: "intake/compression-ratio" });
 });
 
 test("a compressed prefix exceeds the ratio before the first yield despite legal totals", async () => {
@@ -316,4 +329,46 @@ test("per-member expansion cannot borrow from a preceding stored member", async 
   const bytes = archive([{ data }, { name: "b", data, method: 8, body }]);
   await assert.rejects(collect(bytes, { maxReadChunkBytes: 512, maxCompressionRatio: 10 }),
     { code: "intake/compression-ratio" });
+});
+
+test("names equal after NFC and file/directory clashes are rejected before any payload", async () => {
+  for (const [names, code] of [
+    [["\u00e9", "e\u0301"], "path-collision"], [["a", "a"], "path-collision"], [["d/", "d/"], "path-collision"],
+    [["a", "a/b"], "path-clash"], [["a/b", "a"], "path-clash"], [["a/", "a"], "path-clash"],
+  ]) {
+    const specs = names.map(name => name.endsWith("/") ? { name, attr: 0x41ed0010, data: "" } : { name });
+    const input = source(archive(specs));
+    const end = input.reads.length;
+    await assert.rejects(collect(input), { code: "intake/" + code }, names.join(" + "));
+    const central = Number(input.sizeBytes) - 22 - specs.reduce((n, spec) => n + 46 + Buffer.byteLength(spec.name), 0);
+    assert.ok(input.reads.slice(end).every(([at]) => at >= central), "no local header or payload was read");
+  }
+  assert.equal((await collect(archive([{ name: "d/", attr: 0x41ed0010, data: "" }, { name: "d/a" }, { name: "d/b" }]))).length, 3);
+});
+
+test("exact depth and small-file limits, coded structural rejections and uncoded source failures", async () => {
+  const bytes = archive([{ name: "a/b/c" }, { name: "big", data: "123456" }]);
+  const exact = { maxNestingDepth: 3, smallFileBytes: 5n, maxSmallFiles: 1 };
+  assert.equal((await collect(bytes, exact)).length, 2);
+  await assert.rejects(collect(bytes, { ...exact, maxNestingDepth: 2 }), { code: "intake/nesting-too-deep" });
+  await assert.rejects(collect(bytes, { ...exact, maxSmallFiles: 0 }), { code: "intake/too-many-small-files" });
+  await assert.rejects(collect(bytes, { ...exact, smallFileBytes: 6n }), { code: "intake/too-many-small-files" });
+  await assert.rejects(collect(archive([{ name: "../x" }])), { code: "intake/path-traversal" });
+  await assert.rejects(collect(archive([{ name: "/x" }])), { code: "intake/path-absolute" });
+  await assert.rejects(collect(archive([{ attr: 0xa1ff0000 }])), { code: "intake/link-rejected" });
+  await assert.rejects(collect(archive([{ attr: 0x60000000 }])), { code: "intake/special-file-rejected" });
+  for (const broken of [archive([{ crc: 1 }]), archive([{}]).subarray(0, -1), Buffer.alloc(5), archive([{ method: 12 }])]) {
+    await assert.rejects(collect(broken), { code: "intake/path-ambiguous" });
+  }
+  const packed = deflateRawSync("hello");
+  for (const body of [packed.subarray(0, -1), cat(packed, word(0)), Buffer.alloc(packed.length, 0xff)]) {
+    await assert.rejects(collect(archive([{ method: 8, body }])), { code: "intake/path-ambiguous" });
+  }
+  const changed = source(archive([{}]));
+  const iter = readZip(changed, defaults);
+  const chunks = (await iter.next()).value.openStream().chunks();
+  await chunks.next();
+  changed.sizeBytes++;
+  await assert.rejects(chunks.next(), e => /changed/.test(e.message) && e.code === undefined);
+  await iter.return();
 });

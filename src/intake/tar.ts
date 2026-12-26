@@ -1,12 +1,17 @@
 /** Sequential, bounded tar and gzip-tar reader. Archive content is only yielded as streams. */
 
 import { Readable } from "node:stream";
-import { createGunzip } from "node:zlib";
+import { crc32, createInflateRaw } from "node:zlib";
 import { createPackageAccounting, IntakeError, type IntakeLimits } from "./policy.js";
-import { validateEntryPath } from "./paths.js";
-import type { BoundedByteStream, CancellationToken, IntakeMember, ReadTar, SizedRandomAccessSource } from "./ports.js";
+import { PathRegistry, validateEntryPath } from "./paths.js";
+import type { BoundedByteStream, CancellationToken, ReadTar, SizedRandomAccessSource } from "./ports.js";
 
 const BLOCK = 512;
+/** One positioned source read never exceeds this, whatever the policy's streaming chunk (matches the input source's window). */
+const SOURCE_WINDOW = 1024 * 1024;
+/** A local PAX header only ever carries one path and one size here; anything larger is not read. */
+const MAX_PAX_BYTES = 64 * 1024;
+const sourceWindow = (limits: IntakeLimits): number => Math.min(limits.maxReadChunkBytes, SOURCE_WINDOW);
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 function bad(code: ConstructorParameters<typeof IntakeError>[0], message: string, details?: ConstructorParameters<typeof IntakeError>[2]): never {
@@ -48,63 +53,61 @@ function checkChecksum(header: Uint8Array): void {
   if (sum !== expected) bad("intake/path-ambiguous", "tar header checksum mismatch", { expected: expected.toString(), actual: sum.toString() });
 }
 
+/** A source that grows or shrinks is a change, not a malformed archive: it carries no intake code. */
+function assertUnchanged(source: SizedRandomAccessSource, size: bigint): void {
+  if (source.sizeBytes !== size) throw new Error("Intake input changed during inspection: tar source size changed");
+}
+
 class ArchiveReader {
   #iterator: AsyncIterator<Uint8Array>;
   #buffer = new Uint8Array(0);
+  #offset = 0;
   #ended = false;
-  #gzip: ReturnType<typeof createGunzip> | undefined;
-  #expanded = 0n;
   #limits: IntakeLimits;
   #token?: CancellationToken;
+  /** Fixed 512-byte tar blocks must be readable even when the streaming chunk is smaller. */
+  #window: number;
 
-  constructor(chunks: AsyncIterable<Uint8Array>, limits: IntakeLimits, token?: CancellationToken, gzip?: ReturnType<typeof createGunzip>, compressed?: { compressed: bigint }) {
-    this.#iterator = chunks[Symbol.asyncIterator](); this.#limits = limits; this.#token = token; this.#gzip = gzip; this.#compressedState = compressed;
+  constructor(chunks: AsyncIterable<Uint8Array>, limits: IntakeLimits, token?: CancellationToken) {
+    this.#iterator = chunks[Symbol.asyncIterator](); this.#limits = limits; this.#token = token;
+    this.#window = Math.max(BLOCK, limits.maxReadChunkBytes);
   }
-  #compressedState?: { compressed: bigint };
+
+  #available(): number { return this.#buffer.length - this.#offset; }
 
   async #fill(want: number): Promise<void> {
-    while (this.#buffer.length < want && !this.#ended) {
+    while (this.#available() < want && !this.#ended) {
       this.#token?.throwIfCancelled();
-      let item: IteratorResult<Uint8Array>;
-      try { item = await this.#iterator.next(); }
-      catch (error) {
-        if (error instanceof IntakeError) throw error;
-        bad("intake/path-ambiguous", "gzip stream is corrupt or truncated");
-      }
+      const item = await this.#iterator.next();
       if (item.done) { this.#ended = true; break; }
       const chunk = item.value;
       if (chunk.length > this.#limits.maxReadChunkBytes) bad("intake/path-ambiguous", "archive source exceeded maxReadChunkBytes");
-      if (this.#gzip) {
-        this.#expanded += BigInt(chunk.length);
-        const compressedBytes = this.#compressedState?.compressed ?? 0n;
-        const denominator = compressedBytes > 0n ? compressedBytes : 1n;
-        const ratioCap = this.#limits.maxCompressionRatio > Number.MAX_SAFE_INTEGER
-          ? undefined
-          : BigInt(Math.ceil(this.#limits.maxCompressionRatio));
-        if (ratioCap !== undefined && this.#expanded > denominator * ratioCap) {
-          bad("intake/compression-ratio", "gzip expansion exceeds maxCompressionRatio", { expanded: this.#expanded.toString(), compressed: compressedBytes.toString(), limit: this.#limits.maxCompressionRatio });
-        }
-      }
-      const joined = new Uint8Array(this.#buffer.length + chunk.length);
-      joined.set(this.#buffer); joined.set(chunk, this.#buffer.length); this.#buffer = joined;
+      // Compact here only: the unread remainder is below one window, so reads never recopy it.
+      const joined = new Uint8Array(this.#available() + chunk.length);
+      joined.set(this.#buffer.subarray(this.#offset)); joined.set(chunk, this.#available());
+      this.#buffer = joined; this.#offset = 0;
     }
   }
 
-  async read(length: number): Promise<Uint8Array> {
-    if (!Number.isSafeInteger(length) || length < 0 || length > this.#limits.maxReadChunkBytes) bad("intake/limit-invalid", "invalid bounded archive read length", { length });
+  /** Never buffers more than one window plus one source chunk. */
+  async read(length: number, token?: CancellationToken): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(length) || length < 0 || length > this.#window) bad("intake/limit-invalid", "invalid bounded archive read length", { length });
+    token?.throwIfCancelled();
     await this.#fill(length);
-    const count = Math.min(length, this.#buffer.length);
-    const result = this.#buffer.slice(0, count);
-    this.#buffer = this.#buffer.slice(count);
+    token?.throwIfCancelled();
+    const count = Math.min(length, this.#available());
+    const result = this.#buffer.slice(this.#offset, this.#offset + count);
+    this.#offset += count;
     return result;
   }
 
-  async exact(length: number): Promise<Uint8Array> {
-    const result = await this.read(length);
+  async exact(length: number, token?: CancellationToken): Promise<Uint8Array> {
+    const result = await this.read(length, token);
     if (result.length !== length) bad("intake/path-ambiguous", "truncated tar stream", { expected: length, actual: result.length });
     return result;
   }
 
+  /** Padding after the end markers is metadata: charged before it is examined, so it stays bounded. */
   async drainZeroes(accounting: ReturnType<typeof createPackageAccounting>): Promise<void> {
     while (true) {
       const chunk = await this.read(this.#limits.maxReadChunkBytes);
@@ -115,80 +118,197 @@ class ArchiveReader {
   }
 
   async close(): Promise<void> {
-    try { await this.#iterator.return?.(); } finally { this.#gzip?.destroy(); }
+    this.#ended = true; this.#buffer = new Uint8Array(0); this.#offset = 0;
+    await this.#iterator.return?.();
   }
 }
 
 function sourceChunks(source: SizedRandomAccessSource, limits: IntakeLimits, token?: CancellationToken): AsyncIterable<Uint8Array> {
   return { async *[Symbol.asyncIterator]() {
+    const size = source.sizeBytes;
     let position = 0n;
-    while (position < source.sizeBytes) {
+    while (position < size) {
       token?.throwIfCancelled();
-      const remaining = source.sizeBytes - position;
-      const amount = Number(remaining > BigInt(limits.maxReadChunkBytes) ? BigInt(limits.maxReadChunkBytes) : remaining);
+      const remaining = size - position;
+      const amount = Number(remaining > BigInt(sourceWindow(limits)) ? BigInt(sourceWindow(limits)) : remaining);
       const chunk = await source.read(position, amount, token);
+      assertUnchanged(source, size);
       if (chunk.length === 0 || chunk.length > amount) bad("intake/path-ambiguous", "source changed or violated bounded read contract");
       position += BigInt(chunk.length);
       yield chunk;
     }
+    assertUnchanged(source, size);
   } };
 }
 
-async function sourceExact(source: SizedRandomAccessSource, position: bigint, length: number, token?: CancellationToken): Promise<Uint8Array> {
+async function sourceExact(source: SizedRandomAccessSource, position: bigint, length: number, chunk: number, token?: CancellationToken): Promise<Uint8Array> {
   const out = new Uint8Array(length);
   let done = 0;
   while (done < length) {
     token?.throwIfCancelled();
-    const part = await source.read(position + BigInt(done), length - done, token);
-    if (part.length === 0 || part.length > length - done) bad("intake/path-ambiguous", "truncated or changing gzip header");
+    const want = Math.min(chunk, length - done);
+    const part = await source.read(position + BigInt(done), want, token);
+    if (part.length === 0 || part.length > want) bad("intake/path-ambiguous", "truncated or changing gzip stream");
     out.set(part, done); done += part.length;
   }
   return out;
 }
 
-/** Validate optional RFC 1952 fields before zlib sees them, charging all metadata first. */
-async function checkGzipHeader(source: SizedRandomAccessSource, limits: IntakeLimits, accounting: ReturnType<typeof createPackageAccounting>, token?: CancellationToken): Promise<void> {
-  const base = await sourceExact(source, 0n, 10, token);
+type Accounting = ReturnType<typeof createPackageAccounting>;
+
+/**
+ * Parse one RFC 1952 member header at `start` without handing it to zlib.
+ * Every byte is charged as metadata before it is read, so optional extra,
+ * name and comment fields of any member (the first or a concatenated one)
+ * can never exceed `maxMetadataBytes`. Returns the offset of the deflate data.
+ */
+async function gzipHeader(source: SizedRandomAccessSource, start: bigint, limits: IntakeLimits, accounting: Accounting, token?: CancellationToken): Promise<bigint> {
+  const size = source.sizeBytes;
+  const chunk = sourceWindow(limits);
+  let position = start;
+  let crc = 0;
+  const take = async (length: number): Promise<Uint8Array> => {
+    if (position + BigInt(length) > size) bad("intake/path-ambiguous", "truncated gzip header");
+    accounting.addMetadataBytes(BigInt(length));
+    const bytes = await sourceExact(source, position, length, chunk, token);
+    crc = crc32(bytes, crc); position += BigInt(length);
+    return bytes;
+  };
+  const base = await take(10);
   if (base[0] !== 0x1f || base[1] !== 0x8b || base[2] !== 8 || (base[3]! & 0xe0) !== 0) bad("intake/path-ambiguous", "invalid gzip header");
-  accounting.addMetadataBytes(10n);
-  let position = 10n;
   const flags = base[3]!;
   if ((flags & 4) !== 0) {
-    const xlenBytes = await sourceExact(source, position, 2, token); position += 2n;
-    const xlen = BigInt(xlenBytes[0]! | (xlenBytes[1]! << 8));
-    accounting.addMetadataBytes(2n + xlen);
-    if (position + xlen > source.sizeBytes) bad("intake/path-ambiguous", "truncated gzip extra field");
-    position += xlen;
+    const xlenBytes = await take(2);
+    const xlen = xlenBytes[0]! | (xlenBytes[1]! << 8);
+    if (position + BigInt(xlen) > size) bad("intake/path-ambiguous", "truncated gzip extra field");
+    accounting.addMetadataBytes(BigInt(xlen));
+    for (let done = 0; done < xlen;) {
+      const n = Math.min(chunk, xlen - done);
+      crc = crc32(await sourceExact(source, position, n, chunk, token), crc);
+      position += BigInt(n); done += n;
+    }
   }
   for (const flag of [8, 16]) {
     if ((flags & flag) === 0) continue;
-    let terminated = false;
-    while (!terminated) {
-      const remaining = limits.maxMetadataBytes - accounting.totalMetadataBytes;
-      if (remaining <= 0n) bad("intake/metadata-too-large", "gzip name/comment exceeds metadata limit");
-      const count = Number(remaining > BigInt(limits.maxReadChunkBytes) ? BigInt(limits.maxReadChunkBytes) : remaining);
-      const part = await sourceExact(source, position, count, token);
+    for (let terminated = false; !terminated;) {
+      const allowance = limits.maxMetadataBytes - accounting.totalMetadataBytes;
+      if (allowance <= 0n) bad("intake/metadata-too-large", "gzip name or comment exceeds maxMetadataBytes");
+      const available = size - position;
+      if (available <= 0n) bad("intake/path-ambiguous", "truncated gzip name or comment");
+      let count = BigInt(Math.min(chunk, 4096));
+      if (count > allowance) count = allowance;
+      if (count > available) count = available;
+      const part = await sourceExact(source, position, Number(count), chunk, token);
       const nul = part.indexOf(0);
       const consumed = nul < 0 ? part.length : nul + 1;
-      accounting.addMetadataBytes(BigInt(consumed)); position += BigInt(consumed); terminated = nul >= 0;
-      if (!terminated && BigInt(part.length) < remaining) bad("intake/path-ambiguous", "truncated gzip name/comment");
+      accounting.addMetadataBytes(BigInt(consumed));
+      crc = crc32(part.subarray(0, consumed), crc);
+      position += BigInt(consumed); terminated = nul >= 0;
     }
   }
-  if ((flags & 2) !== 0) { await sourceExact(source, position, 2, token); accounting.addMetadataBytes(2n); }
+  if ((flags & 2) !== 0) {
+    const expected = crc & 0xffff;
+    const stored = await take(2);
+    if ((stored[0]! | (stored[1]! << 8)) !== expected) bad("intake/path-ambiguous", "gzip header checksum mismatch");
+  }
+  return position;
 }
 
-async function* gzipChunks(source: SizedRandomAccessSource, limits: IntakeLimits, token: CancellationToken | undefined, state: { compressed: bigint }, gunzip: ReturnType<typeof createGunzip>): AsyncIterable<Uint8Array> {
-  const input = Readable.from((async function* () {
-    for await (const chunk of sourceChunks(source, limits, token)) { state.compressed += BigInt(chunk.length); yield chunk; }
-  })(), { objectMode: false, highWaterMark: limits.maxReadChunkBytes });
-  input.pipe(gunzip);
-  try {
-    for await (const chunk of gunzip) {
-      token?.throwIfCancelled();
-      const bytes = chunk as Uint8Array;
-      for (let offset = 0; offset < bytes.length; offset += limits.maxReadChunkBytes) yield bytes.subarray(offset, Math.min(bytes.length, offset + limits.maxReadChunkBytes));
+/**
+ * Decode a gzip file as a sequence of RFC 1952 members, framing each one here
+ * and using zlib for the raw deflate data alone.
+ *
+ * - Expansion is checked per member, on every output chunk, against the
+ *   compressed bytes zlib has consumed so far (`bytesWritten`). Bytes that
+ *   were read from the source but are still queued, headers, trailers and
+ *   padding never count, so they cannot be used to buy expansion.
+ * - Headers and trailers of every member, and zero padding after the last
+ *   one, are charged as metadata. Anything else after a member is rejected.
+ * - A member that ends early or fails its CRC-32/length trailer is rejected.
+ */
+async function* gzipChunks(source: SizedRandomAccessSource, limits: IntakeLimits, accounting: Accounting, token?: CancellationToken): AsyncGenerator<Uint8Array> {
+  const size = source.sizeBytes;
+  const chunk = sourceWindow(limits);
+  const ratio = BigInt(limits.maxCompressionRatio);
+  let position = 0n;
+  for (let members = 0; position < size; members += 1) {
+    token?.throwIfCancelled();
+    assertUnchanged(source, size);
+    // Each member costs a decoder and a read-ahead, so their number is capped like entries are:
+    // a stream of empty members cannot buy unbounded work with a few metadata bytes each.
+    if (members > limits.maxEntries) bad("intake/metadata-too-large", "gzip stream has more members than maxEntries", { limit: limits.maxEntries });
+    if (members > 0) {
+      const probe = await sourceExact(source, position, Number(size - position > 2n ? 2n : size - position), chunk, token);
+      if (probe.length !== 2 || probe[0] !== 0x1f || probe[1] !== 0x8b) {
+        while (position < size) {
+          token?.throwIfCancelled();
+          const n = Number(size - position > BigInt(chunk) ? BigInt(chunk) : size - position);
+          accounting.addMetadataBytes(BigInt(n));
+          const padding = await sourceExact(source, position, n, chunk, token);
+          if (padding.some((byte) => byte !== 0)) bad("intake/path-ambiguous", "non-zero data follows the gzip stream");
+          position += BigInt(n);
+        }
+        break;
+      }
     }
-  } finally { input.destroy(); gunzip.destroy(); }
+    const start = await gzipHeader(source, position, limits, accounting, token);
+    let failure: unknown;
+    const feeder = Readable.from((async function* () {
+      try {
+        for (let at = start; at < size;) {
+          token?.throwIfCancelled();
+          const want = Number(size - at > BigInt(chunk) ? BigInt(chunk) : size - at);
+          const part = await source.read(at, want, token);
+          assertUnchanged(source, size);
+          if (part.length === 0 || part.length > want) bad("intake/path-ambiguous", "source changed or violated bounded read contract");
+          at += BigInt(part.length);
+          yield part;
+        }
+      } catch (error) { failure = error; throw error; }
+    })(), { objectMode: false, highWaterMark: 1 });
+    // One output block at a time: zlib stops consuming input while a block waits to be read.
+    const options = { chunkSize: Math.max(64, limits.maxReadChunkBytes), highWaterMark: 1 };
+    const inflate = createInflateRaw(options);
+    feeder.on("error", (error) => inflate.destroy(error));
+    feeder.pipe(inflate);
+    let expanded = 0n;
+    let crc = 0;
+    try {
+      for await (const block of inflate) {
+        const bytes = block as Uint8Array;
+        for (let offset = 0; offset < bytes.length; offset += limits.maxReadChunkBytes) {
+          token?.throwIfCancelled();
+          const part = bytes.subarray(offset, Math.min(bytes.length, offset + limits.maxReadChunkBytes));
+          expanded += BigInt(part.length);
+          const consumed = BigInt(inflate.bytesWritten);
+          if (expanded > consumed * ratio) {
+            bad("intake/compression-ratio", "gzip expansion exceeds maxCompressionRatio", { expanded: expanded.toString(), compressed: consumed.toString(), limit: limits.maxCompressionRatio });
+          }
+          crc = crc32(part, crc);
+          yield part;
+        }
+      }
+    } catch (error) {
+      if (failure !== undefined) throw failure;
+      if (error instanceof IntakeError || !isZlibError(error)) throw error;
+      bad("intake/path-ambiguous", "gzip stream is corrupt or truncated");
+    } finally { feeder.destroy(); inflate.destroy(); }
+    if (failure !== undefined) throw failure;
+    position = start + BigInt(inflate.bytesWritten);
+    if (position + 8n > size) bad("intake/path-ambiguous", "gzip stream is corrupt or truncated");
+    accounting.addMetadataBytes(8n);
+    const trailer = Buffer.from(await sourceExact(source, position, 8, chunk, token));
+    position += 8n;
+    if (trailer.readUInt32LE(0) !== (crc >>> 0) || BigInt(trailer.readUInt32LE(4)) !== (expanded & 0xffffffffn)) {
+      bad("intake/path-ambiguous", "gzip stream is corrupt or truncated");
+    }
+  }
+  assertUnchanged(source, size);
+}
+
+function isZlibError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && (code.startsWith("Z_") || code === "ERR_STREAM_PREMATURE_CLOSE");
 }
 
 function parsePax(data: Uint8Array): Map<string, string> {
@@ -198,6 +318,7 @@ function parsePax(data: Uint8Array): Map<string, string> {
     let space = offset;
     while (space < data.length && data[space] !== 32) space += 1;
     if (space === data.length) bad("intake/path-ambiguous", "malformed PAX record length");
+    if (space - offset > 20) bad("intake/path-ambiguous", "malformed PAX record length");
     const lengthText = String.fromCharCode(...data.subarray(offset, space));
     if (!/^[1-9][0-9]*$/.test(lengthText)) bad("intake/path-ambiguous", "malformed PAX record length");
     const recordLength = Number(lengthText);
@@ -217,20 +338,20 @@ function parsePax(data: Uint8Array): Map<string, string> {
 }
 
 function paxSize(value: string): bigint {
-  if (!/^(0|[1-9][0-9]*)$/.test(value)) bad("intake/path-ambiguous", "invalid PAX size");
+  if (value.length > 20 || !/^(0|[1-9][0-9]*)$/.test(value)) bad("intake/path-ambiguous", "invalid PAX size");
   return BigInt(value);
 }
 
 export const readTar: ReadTar = async function* (source, limits, token) {
   const accounting = createPackageAccounting(limits);
-  const first = await source.read(0n, 2, token);
+  const registry = new PathRegistry();
+  token?.throwIfCancelled();
+  const sourceSize = source.sizeBytes;
+  const first = sourceSize < 2n ? new Uint8Array(0) : await sourceExact(source, 0n, 2, sourceWindow(limits), token);
   if (first.length < 2) bad("intake/path-ambiguous", "truncated archive input");
   const gzip = first[0] === 0x1f && first[1] === 0x8b;
-  if (gzip) await checkGzipHeader(source, limits, accounting, token);
-  const gunzip = gzip ? createGunzip({ chunkSize: limits.maxReadChunkBytes }) : undefined;
-  const compressed = { compressed: 0n };
-  const rawChunks = gzip ? gzipChunks(source, limits, token, compressed, gunzip!) : sourceChunks(source, limits, token);
-  const reader = new ArchiveReader(rawChunks, limits, token, gunzip, compressed);
+  const rawChunks = gzip ? gzipChunks(source, limits, accounting, token) : sourceChunks(source, limits, token);
+  const reader = new ArchiveReader(rawChunks, limits, token);
   // The two-byte probe is repeated by the source iterator; no source position or archive byte is lost.
   let pax: Map<string, string> | undefined;
   let activeComplete = true;
@@ -247,6 +368,8 @@ export const readTar: ReadTar = async function* (source, limits, token) {
         const second = await reader.exact(BLOCK); accounting.addMetadataBytes(512n);
         if (second.some((byte) => byte !== 0)) bad("intake/path-ambiguous", "tar has only one end marker");
         await reader.drainZeroes(accounting);
+        token?.throwIfCancelled();
+        assertUnchanged(source, sourceSize);
         return;
       }
       checkChecksum(header);
@@ -270,7 +393,7 @@ export const readTar: ReadTar = async function* (source, limits, token) {
 
       if (type === "x") {
         if (pax) bad("intake/path-ambiguous", "stacked PAX extensions are unsupported");
-        if (size > limits.maxMetadataBytes || size > BigInt(Number.MAX_SAFE_INTEGER)) bad("intake/metadata-too-large", "PAX extension exceeds metadata limit", { size: size.toString(), limit: limits.maxMetadataBytes.toString() });
+        if (size > limits.maxMetadataBytes || size > BigInt(MAX_PAX_BYTES)) bad("intake/metadata-too-large", "PAX extension exceeds metadata limit", { size: size.toString(), limit: limits.maxMetadataBytes.toString() });
         accounting.addMetadataBytes(size);
         const payload = new Uint8Array(Number(size));
         for (let offset = 0; offset < payload.length;) { const part = await reader.exact(Math.min(limits.maxReadChunkBytes, payload.length - offset)); payload.set(part, offset); offset += part.length; }
@@ -294,14 +417,16 @@ export const readTar: ReadTar = async function* (source, limits, token) {
       const validated = validateEntryPath(limits, path);
       if (paxPath !== undefined) accounting.addMetadataBytes(BigInt(Buffer.byteLength(path, "utf8")));
       if (type === "5" && size !== 0n) bad("intake/path-ambiguous", "directory entry must have zero size", { path, size: size.toString() });
+      // Limits and collisions are settled from the header alone, before any content is read.
       accounting.addEntry({ path, declaredBytes: type === "5" ? 0n : size, isDirectory: type === "5" });
+      if (type === "5") registry.registerDirectory(validated); else registry.register(validated);
       if (type === "5") {
         yield { path: validated, kind: "directory", declaredBytes: 0n };
         continue;
       }
       let opened = false; activeComplete = false;
       const padding = Number((512n - size % 512n) % 512n);
-      const openStream = (): BoundedByteStream => {
+      const openStream = (child?: CancellationToken): BoundedByteStream => {
         if (opened) bad("intake/path-ambiguous", "tar member stream is single-use", { path });
         opened = true;
         let cancelled = false;
@@ -309,10 +434,10 @@ export const readTar: ReadTar = async function* (source, limits, token) {
           async *chunks() {
             let remaining = size;
             while (remaining > 0n) {
-              token?.throwIfCancelled();
+              token?.throwIfCancelled(); child?.throwIfCancelled();
               if (cancelled) return;
               const amount = Number(remaining > BigInt(limits.maxReadChunkBytes) ? BigInt(limits.maxReadChunkBytes) : remaining);
-              const chunk = await reader.exact(amount);
+              const chunk = await reader.exact(amount, child);
               remaining -= BigInt(chunk.length); accounting.addActualBytes(BigInt(chunk.length)); yield chunk;
             }
             if (padding) { const bytes = await reader.exact(padding); accounting.addMetadataBytes(BigInt(padding)); if (bytes.some((byte) => byte !== 0)) bad("intake/path-ambiguous", "non-zero tar member padding", { path }); }

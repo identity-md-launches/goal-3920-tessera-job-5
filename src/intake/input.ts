@@ -3,7 +3,7 @@ import { lstat, open, opendir, realpath, type FileHandle } from "node:fs/promise
 import { dirname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
-import { validateEntryPath } from "./paths.js";
+import { PathRegistry, validateEntryPath } from "./paths.js";
 import { assertValidLimits, createPackageAccounting, IntakeError, type IntakeLimits } from "./policy.js";
 import type { BoundedByteStream, CancellationToken, IntakeMember, SizedRandomAccessSource, WithInput } from "./ports.js";
 
@@ -164,11 +164,15 @@ async function gzipTar(source: SizedRandomAccessSource): Promise<boolean> {
       yield await source.read(pos, 512);
     }
   }
+  let failure: { error: unknown } | undefined;
+  async function* guarded() {
+    try { yield* prefix(); } catch (error) { failure = { error }; throw error; }
+  }
   const block = Buffer.alloc(512);
   let used = 0;
   const stop = new AbortController();
   try {
-    await pipeline(prefix(), createGunzip({ chunkSize: 512 }), async (output) => {
+    await pipeline(guarded(), createGunzip({ chunkSize: 512 }), async (output) => {
       for await (const bytes of output) {
         used += bytes.copy(block, used);
         if (used === block.length) {
@@ -178,7 +182,12 @@ async function gzipTar(source: SizedRandomAccessSource): Promise<boolean> {
       }
     }, { signal: stop.signal });
   } catch (error) {
-    if (!stop.signal.aborted || !(error instanceof Error) || error.name !== "AbortError") throw error;
+    // A source failure (change, close, cancellation) is never mistaken for bad gzip data.
+    if (failure) throw failure.error;
+    if (stop.signal.aborted && error instanceof Error && error.name === "AbortError") return used === block.length && tarHeader(block);
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (typeof code === "string" && code.startsWith("Z_")) return false;
+    throw error;
   }
   return used === block.length && tarHeader(block);
 }
@@ -189,7 +198,7 @@ async function detect(source: SizedRandomAccessSource): Promise<"zip" | "tar"> {
       ((prefix[2] === 3 && prefix[3] === 4) || (prefix[2] === 5 && prefix[3] === 6))) return "zip";
   if (tarHeader(prefix)) return "tar";
   if (prefix[0] === 0x1f && prefix[1] === 0x8b && await gzipTar(source)) return "tar";
-  throw new Error("Unsupported intake archive");
+  throw new IntakeError("intake/path-ambiguous", "Unsupported intake archive");
 }
 
 export const withInput: WithInput = async (inputPath, limits, use) => {
@@ -293,6 +302,7 @@ export async function* readDirectory(
   const root = await rootSnapshot(directoryPath);
   if (!root.directory) special();
   const seen: Snapshot[] = [];
+  const registry = new PathRegistry();
 
   async function* walk(parent: Snapshot, prefix: string): AsyncGenerator<IntakeMember> {
     token?.throwIfCancelled();
@@ -328,6 +338,8 @@ export async function* readDirectory(
           const item = await inspect(full);
           const declaredBytes = item.directory ? 0n : item.size;
           accounting.addEntry({ path: raw, declaredBytes, isDirectory: item.directory });
+          // A filesystem can hold two names that are equal after NFC; neither is read.
+          if (item.directory) registry.registerDirectory(path); else registry.register(path);
           seen.push(item);
           token?.throwIfCancelled();
           if (item.directory) {
