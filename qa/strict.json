@@ -1,0 +1,400 @@
+{
+  "target": "strict",
+  "batch": "intake-final",
+  "parent": "86e7ba12c6bd4057a53b194c7a877e80388a013b",
+  "parentTree": "87f89ed261525a1aa09eb04481d973a49747c42a",
+  "commit": "41a02ec5fda9b0248a7d3d2904387fc5bb0bc505",
+  "tree": "1c739cfa7678280ffb2637073f88ca61cb54e3c8",
+  "assemblyTree": "1c739cfa7678280ffb2637073f88ca61cb54e3c8",
+  "digests": {
+    "Tessera.bundle": "4ae9677c276903bd35ef4cb8a62ec81cdfc33ac205373e8cb3bf374ea3a0da69",
+    "Tessera.patch": "8200f3607a171032c9305d5d5668ab8b34ccaa52d6db33492331be78562a2384"
+  },
+  "verification": "Verified GitHub Git parent and tree, codeload marker and pristine write-tree. Applied tracked src, schemas, docs, scripts and test from trunk excluding scratch. Verified both SHA256SUMS entries and git bundle verify. Fetched refs/heads/intake-job5 onto the parent and used a separate clean detached checkout of the fetched commit.",
+  "runtime": {
+    "node": "24.21.0",
+    "npm": "11.19.0"
+  },
+  "setup": "Empty inherited environment. Local pinned tools, scratch home and cache, short absolute fixture alias into the checkout cache, Unix IPC allowed. Unchanged check.mjs runs npm run install:offline, typecheck, clean build and node --test with its network guard. No TESSERA_PG_URL. Sparse measurements enabled by TESSERA_SPARSE_EVIDENCE on the full bundle run.",
+  "base": {
+    "command": "TESSERA_STRICT_RUNTIME=1 npm run check",
+    "exitCode": 0,
+    "files": [
+      "test/acceptance.test.mjs",
+      "test/canonical-artifact-events.test.mjs",
+      "test/canonical-changes.test.mjs",
+      "test/canonical-compat.test.mjs",
+      "test/canonical-conformance.test.mjs",
+      "test/canonical-derivation-scope.test.mjs",
+      "test/canonical-finding.test.mjs",
+      "test/canonical-fingerprint.test.mjs",
+      "test/canonical-integration.test.mjs",
+      "test/canonical-lineage-budget.test.mjs",
+      "test/canonical-lineage-scope.test.mjs",
+      "test/canonical-order-ties.test.mjs",
+      "test/canonical-packages.test.mjs",
+      "test/canonical-records.test.mjs",
+      "test/canonical-relationships.test.mjs",
+      "test/canonical-release-lineage.test.mjs",
+      "test/canonical-source-r2.test.mjs",
+      "test/canonical-status.test.mjs",
+      "test/cli.test.mjs",
+      "test/contracts.test.mjs",
+      "test/discovery-compat.test.mjs",
+      "test/discovery-fold.test.mjs",
+      "test/discovery-memory.test.mjs",
+      "test/discovery-postgres.test.mjs",
+      "test/discovery-references.test.mjs",
+      "test/discovery-upgrade.test.mjs",
+      "test/docs.test.mjs",
+      "test/inspect-env.test.mjs",
+      "test/inspect-options.test.mjs",
+      "test/inspect.test.mjs",
+      "test/persistence-archive.test.mjs",
+      "test/persistence-authz.test.mjs",
+      "test/persistence-engine.test.mjs",
+      "test/persistence-integration.test.mjs",
+      "test/persistence-jcs.test.mjs",
+      "test/persistence-limits.test.mjs",
+      "test/persistence-memory.test.mjs",
+      "test/persistence-operations.test.mjs",
+      "test/persistence-postgres.test.mjs",
+      "test/pg-client-socket.test.mjs",
+      "test/pg-client.test.mjs",
+      "test/pg-vendor.test.mjs",
+      "test/streaming.test.mjs",
+      "test/toolchain.test.mjs",
+      "test/verifier.test.mjs"
+    ],
+    "tests": 1247,
+    "suites": 13,
+    "pass": 1247,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0,
+    "duration_ms": 372908.505201,
+    "skipReasons": [],
+    "namesSha256": "c6c5a6a08baf643d325c3f44fe872e3309d96f4351b99912b56628492386400a",
+    "tapSha256": "ec8fe972a2e69108f5177cefa8261373c32eb9cef280d0c37b144644f6297be8"
+  },
+  "focus": {
+    "command": "TESSERA_STRICT_RUNTIME=1 npm run check -- test/intake-*.test.mjs",
+    "exitCode": 0,
+    "files": [
+      "test/intake-adapters.test.mjs",
+      "test/intake-child.test.mjs",
+      "test/intake-gguf.test.mjs",
+      "test/intake-hash.test.mjs",
+      "test/intake-hostile.test.mjs",
+      "test/intake-identity.test.mjs",
+      "test/intake-input.test.mjs",
+      "test/intake-inspection.test.mjs",
+      "test/intake-leases.test.mjs",
+      "test/intake-limits.test.mjs",
+      "test/intake-operations.test.mjs",
+      "test/intake-pickle.test.mjs",
+      "test/intake-policy.test.mjs",
+      "test/intake-privacy.test.mjs",
+      "test/intake-private.test.mjs",
+      "test/intake-process.test.mjs",
+      "test/intake-projection.test.mjs",
+      "test/intake-publication.test.mjs",
+      "test/intake-records.test.mjs",
+      "test/intake-release.test.mjs",
+      "test/intake-safetensors.test.mjs",
+      "test/intake-session.test.mjs",
+      "test/intake-sparse.test.mjs",
+      "test/intake-tar.test.mjs",
+      "test/intake-zip.test.mjs"
+    ],
+    "tests": 698,
+    "suites": 21,
+    "pass": 698,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0,
+    "duration_ms": 40314.096466,
+    "skipReasons": [],
+    "namesSha256": "d2b16940b98f5da2b5849e13db4ad2b8eb8599584f8332a34160ab1649cb2062",
+    "tapSha256": "d0db374fe4c86848f9b6a0811ff8a67bc347b107ddd70829ff44a9bc10d6ef8b"
+  },
+  "strict": {
+    "command": "TESSERA_STRICT_RUNTIME=1 npm run check",
+    "exitCode": 0,
+    "files": [
+      "test/acceptance.test.mjs",
+      "test/canonical-artifact-events.test.mjs",
+      "test/canonical-changes.test.mjs",
+      "test/canonical-compat.test.mjs",
+      "test/canonical-conformance.test.mjs",
+      "test/canonical-derivation-scope.test.mjs",
+      "test/canonical-finding.test.mjs",
+      "test/canonical-fingerprint.test.mjs",
+      "test/canonical-integration.test.mjs",
+      "test/canonical-lineage-budget.test.mjs",
+      "test/canonical-lineage-scope.test.mjs",
+      "test/canonical-order-ties.test.mjs",
+      "test/canonical-packages.test.mjs",
+      "test/canonical-records.test.mjs",
+      "test/canonical-relationships.test.mjs",
+      "test/canonical-release-lineage.test.mjs",
+      "test/canonical-source-r2.test.mjs",
+      "test/canonical-status.test.mjs",
+      "test/cli.test.mjs",
+      "test/contracts.test.mjs",
+      "test/discovery-compat.test.mjs",
+      "test/discovery-fold.test.mjs",
+      "test/discovery-memory.test.mjs",
+      "test/discovery-postgres.test.mjs",
+      "test/discovery-references.test.mjs",
+      "test/discovery-upgrade.test.mjs",
+      "test/docs.test.mjs",
+      "test/inspect-env.test.mjs",
+      "test/inspect-options.test.mjs",
+      "test/inspect.test.mjs",
+      "test/intake-adapters.test.mjs",
+      "test/intake-child.test.mjs",
+      "test/intake-gguf.test.mjs",
+      "test/intake-hash.test.mjs",
+      "test/intake-hostile.test.mjs",
+      "test/intake-identity.test.mjs",
+      "test/intake-input.test.mjs",
+      "test/intake-inspection.test.mjs",
+      "test/intake-leases.test.mjs",
+      "test/intake-limits.test.mjs",
+      "test/intake-operations.test.mjs",
+      "test/intake-pickle.test.mjs",
+      "test/intake-policy.test.mjs",
+      "test/intake-privacy.test.mjs",
+      "test/intake-private.test.mjs",
+      "test/intake-process.test.mjs",
+      "test/intake-projection.test.mjs",
+      "test/intake-publication.test.mjs",
+      "test/intake-records.test.mjs",
+      "test/intake-release.test.mjs",
+      "test/intake-safetensors.test.mjs",
+      "test/intake-session.test.mjs",
+      "test/intake-sparse.test.mjs",
+      "test/intake-tar.test.mjs",
+      "test/intake-zip.test.mjs",
+      "test/persistence-archive.test.mjs",
+      "test/persistence-authz.test.mjs",
+      "test/persistence-engine.test.mjs",
+      "test/persistence-integration.test.mjs",
+      "test/persistence-jcs.test.mjs",
+      "test/persistence-limits.test.mjs",
+      "test/persistence-memory.test.mjs",
+      "test/persistence-operations.test.mjs",
+      "test/persistence-postgres.test.mjs",
+      "test/pg-client-socket.test.mjs",
+      "test/pg-client.test.mjs",
+      "test/pg-vendor.test.mjs",
+      "test/streaming.test.mjs",
+      "test/toolchain.test.mjs",
+      "test/verifier.test.mjs"
+    ],
+    "tests": 1945,
+    "suites": 34,
+    "pass": 1945,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0,
+    "duration_ms": 369432.959507,
+    "skipReasons": [],
+    "namesSha256": "f966d7b82c1a2ceb1da275bbcbc2e6bb0cfcb566cc7c7e576ec8191b0eb575f0",
+    "tapSha256": "ad86db1ac1d88df600fb71824e12254297978bae30e9f6b2299b1b2e6741f765"
+  },
+  "preservation": {
+    "unchangedUpstreamFiles": 57,
+    "combinedNamesSha256": "f966d7b82c1a2ceb1da275bbcbc2e6bb0cfcb566cc7c7e576ec8191b0eb575f0",
+    "method": "No modified or deleted test or handoff files. Package, lock, vendored dependencies and scripts/check.mjs unchanged. Compared every TAP Subtest label including nested suites and duplicates. namesSha256 hashes the UTF-8 JSON.stringify of the sorted label array. Combined parent and focus labels equal the full run."
+  },
+  "retries": [
+    {
+      "command": "TESSERA_STRICT_RUNTIME=1 npm run check",
+      "exitCode": 1,
+      "tests": 1945,
+      "suites": 34,
+      "pass": 1944,
+      "fail": 1,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "duration_ms": 412850.431688,
+      "skipReasons": [],
+      "namesSha256": "f966d7b82c1a2ceb1da275bbcbc2e6bb0cfcb566cc7c7e576ec8191b0eb575f0",
+      "tapSha256": "ea4eee5ff16cdc824fb840a2b15d218174fb4305e57b66bf632e6774ebfe3ac5",
+      "scope": "First bundled run in sandbox",
+      "failure": "test/pg-client-socket.test.mjs:78:1 via 79:16, 68:9 and 70:12. Unix socket listen EPERM. Optional intake socket fixture also reported EPERM."
+    },
+    {
+      "command": "node --test test/pg-client-socket.test.mjs",
+      "exitCode": 1,
+      "tests": 1,
+      "fail": 1,
+      "failure": "Reproduced listen EPERM at test/pg-client-socket.test.mjs:70:12."
+    },
+    {
+      "command": "node --test test/pg-client-socket.test.mjs",
+      "exitCode": 1,
+      "tests": 1,
+      "fail": 1,
+      "failure": "With socket permission, a parent segment in the temporary alias normalized to a nonexistent directory. mkdtemp ENOENT at test/pg-client-socket.test.mjs:27:15 via 79:16."
+    },
+    {
+      "command": "node --test test/pg-client-socket.test.mjs",
+      "exitCode": 0,
+      "tests": 1,
+      "pass": 1,
+      "resolution": "Used short absolute alias directly to project-local check cache with Unix socket permission, then repeated the full check in a fresh checkout."
+    }
+  ],
+  "sparse": {
+    "method": "Full strict suite, real process inspection under a fixed 64 MiB heap budget. Peaks sampled by test/support/intake-sparse.mjs at chunks, events and timer intervals. Bytes except ms and counts. Timings include test pacing.",
+    "runs": [
+      {
+        "bytes": 67108864,
+        "allocatedBytes": 8192,
+        "ms": 801,
+        "sha256": "e66b267ed36cda79f6a73806ef5926674ae519a358868fd98d1538645dffa1be",
+        "independentStreamSha256": "e66b267ed36cda79f6a73806ef5926674ae519a358868fd98d1538645dffa1be",
+        "child": {
+          "heapUsedPeak": 7572448,
+          "heapTotalPeak": 11313152,
+          "externalPeak": 25601286,
+          "arrayBuffersPeak": 23282735,
+          "rssPeak": 79212544,
+          "samples": 154,
+          "heapFlag": "--max-old-space-size=40",
+          "semiSpaceFlag": "--max-semi-space-size=8"
+        },
+        "parent": {
+          "rssStart": 125337600,
+          "rssPeak": 128221184,
+          "rssGrowth": 2883584
+        }
+      },
+      {
+        "bytes": 268435456,
+        "allocatedBytes": 8192,
+        "ms": 2416,
+        "sha256": "c218de52f6f41a98c8150185d94b8154c1811bdf1284b83248f607fd981f46db",
+        "independentStreamSha256": "c218de52f6f41a98c8150185d94b8154c1811bdf1284b83248f607fd981f46db",
+        "child": {
+          "heapUsedPeak": 7018248,
+          "heapTotalPeak": 11313152,
+          "externalPeak": 25601286,
+          "arrayBuffersPeak": 23282735,
+          "rssPeak": 79605760,
+          "samples": 583,
+          "heapFlag": "--max-old-space-size=40",
+          "semiSpaceFlag": "--max-semi-space-size=8"
+        },
+        "parent": {
+          "rssStart": 173989888,
+          "rssPeak": 173989888,
+          "rssGrowth": 0
+        }
+      },
+      {
+        "bytes": 1073741824,
+        "allocatedBytes": 8192,
+        "ms": 8548,
+        "sha256": "652a18b483c25eed424b494d25fe5d31cfea7dd1c1eca4e89c3e62fbdaf39424",
+        "independentStreamSha256": "652a18b483c25eed424b494d25fe5d31cfea7dd1c1eca4e89c3e62fbdaf39424",
+        "child": {
+          "heapUsedPeak": 7139232,
+          "heapTotalPeak": 11313152,
+          "externalPeak": 25601286,
+          "arrayBuffersPeak": 23283167,
+          "rssPeak": 79417344,
+          "samples": 2326,
+          "heapFlag": "--max-old-space-size=40",
+          "semiSpaceFlag": "--max-semi-space-size=8"
+        },
+        "parent": {
+          "rssStart": 213147648,
+          "rssPeak": 213147648,
+          "rssGrowth": 0
+        }
+      }
+    ],
+    "mutations": [
+      {
+        "mutation": "overwrite",
+        "bytes": 268435456,
+        "mutatedAtBytesRead": 67108864,
+        "outcome": "rejected",
+        "reasonCode": "intake/input-changed"
+      },
+      {
+        "mutation": "replacement",
+        "bytes": 268435456,
+        "mutatedAtBytesRead": 67108864,
+        "outcome": "rejected",
+        "reasonCode": "intake/input-changed"
+      },
+      {
+        "mutation": "truncation",
+        "bytes": 268435456,
+        "mutatedAtBytesRead": 67108864,
+        "outcome": "rejected",
+        "reasonCode": "intake/input-changed"
+      }
+    ],
+    "progress": {
+      "polls": 318,
+      "distinctBytesDone": [
+        0,
+        134217728,
+        268435456,
+        402653184,
+        603979776,
+        738197504,
+        872415232,
+        1073741824
+      ],
+      "bytesTotal": 1073741824
+    },
+    "publication": [
+      {
+        "operationRef": "op-sparse-1",
+        "status": "succeeded",
+        "code": null
+      },
+      {
+        "operationRef": "op-sparse-2",
+        "status": "succeeded",
+        "code": null
+      },
+      {
+        "operationRef": "op-sparse-3",
+        "status": "succeeded",
+        "code": null
+      },
+      {
+        "operationRef": "op-sparse-4",
+        "status": "succeeded",
+        "code": null
+      },
+      {
+        "operationRef": "op-sparse-5",
+        "status": "succeeded",
+        "code": null
+      },
+      {
+        "operationRef": "op-sparse-6",
+        "status": "succeeded",
+        "code": null
+      }
+    ]
+  },
+  "unresolvedFailures": [],
+  "limitations": [
+    "No live PostgreSQL or hosted CI. Nested live suites and conditional live cases are outside offline discovery and do not count as TAP skips.",
+    "Sampled memory peaks are not OS high-water marks. Largest measured input was 1 GiB."
+  ]
+}
