@@ -1,0 +1,104 @@
+{
+  "parent": "86e7ba12c6bd4057a53b194c7a877e80388a013b",
+  "parentTree": "87f89ed261525a1aa09eb04481d973a49747c42a",
+  "commit": "41a02ec5fda9b0248a7d3d2904387fc5bb0bc505",
+  "tree": "1c739cfa7678280ffb2637073f88ca61cb54e3c8",
+  "overlay": "b8e5125ef4853b1eb15c3d0793dc0caef677cab0",
+  "overlayTree": "1c739cfa7678280ffb2637073f88ca61cb54e3c8",
+  "verification": "GitHub codeload marker and git write-tree matched. Fetched pinned parent. Overlay tree matched the detached intake-job5 bundle checkout. sha256sum -c SHA256SUMS (both files), git bundle verify and git diff --exit-code HEAD all exited 0.",
+  "node": "24.21.0",
+  "npm": "11.19.0",
+  "install": {
+    "command": "npm run install:offline",
+    "exitCode": 0,
+    "packages": 25
+  },
+  "source": "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-unknown-linux-gnu.tar.gz",
+  "sha256": "53ca01952cb581145e4fb16b6b3b675da345a82879f350707b9f65863a0642f4",
+  "checksumExitCode": 0,
+  "cluster": "Fresh initdb, UTF8, C locale, SCRAM, random password, loopback TCP only, Unix sockets disabled. TESSERA_PG_URL scoped to npm run test:postgres.",
+  "versionQuery": "SHOW server_version",
+  "serverVersion": "18.7",
+  "command": "npm run test:postgres",
+  "exitCode": 0,
+  "tests": 139,
+  "passed": 139,
+  "failed": 0,
+  "skipped": 0,
+  "cancelled": 0,
+  "todo": 0,
+  "durationMs": 123983.577689,
+  "counts": {
+    "live": 87,
+    "pglite": 26,
+    "memory": 25,
+    "independent": 1
+  },
+  "suites": {
+    "test/postgres/conformance.test.mjs": {
+      "live": 56
+    },
+    "test/postgres/concurrency.test.mjs": {
+      "live": 4
+    },
+    "test/postgres/silent.test.mjs": {
+      "live": 3
+    },
+    "test/postgres/inbound.test.mjs": {
+      "live": 3
+    },
+    "test/intake-private.test.mjs": {
+      "independent": 1,
+      "memory": 11,
+      "pglite": 15,
+      "live": 10
+    },
+    "test/intake-adapters.test.mjs": {
+      "memory": 13,
+      "pglite": 10,
+      "live": 10
+    },
+    "test/intake-privacy.test.mjs": {
+      "memory": 1,
+      "pglite": 1,
+      "live": 1
+    }
+  },
+  "accounting": "Node counts each intake service parent plus nine nested tests per backend. Three standalone adapter cases use memory. Private restart, three migrations and rollback use PGlite. The private export surface check uses no store.",
+  "overlaySha256": {
+    "scripts/test-postgres.mjs": "b975b1878d908724a8cded72756e7e8d2428689015b7929eedaaab0bce3a735b",
+    "test/intake-private.test.mjs": "740e15284818563358162760febb22b4cc209460a8159b3583b1aef3af9616da",
+    "test/intake-adapters.test.mjs": "2e46e2680422d15c7ade7a39fdac0859e09583c9eca60dab684360613c589ff5",
+    "test/intake-privacy.test.mjs": "4956bd6e5fb80bdb8095d8242af4d5ccb25ab2becb6c0b568549d6518853bed7"
+  },
+  "cleanup": {
+    "query": "SELECT nspname FROM pg_namespace ORDER BY 1",
+    "before": [
+      "information_schema",
+      "pg_catalog",
+      "pg_toast",
+      "public"
+    ],
+    "after": [
+      "information_schema",
+      "pg_catalog",
+      "pg_toast",
+      "public"
+    ],
+    "stop": "pg_ctl -D db -m fast -w stop",
+    "stopExitCode": 0
+  },
+  "focused": {
+    "command": "node --test --test-concurrency=1 test/intake-publication.test.mjs test/intake-release.test.mjs",
+    "exitCode": 0,
+    "tests": 42,
+    "passed": 42,
+    "failed": 0,
+    "skipped": 0,
+    "cancelled": 0,
+    "todo": 0,
+    "durationMs": 31142.42463
+  },
+  "setupNote": "Initial initdb --pwfile=- failed before startup because '-' was treated as a filename. Retried with a private temporary password file, cleared after initialization.",
+  "limitations": "One local PostgreSQL 18.7 run. Schema comparison checks names, not object contents. Offline QA verifies evidence consistency without starting PostgreSQL."
+}
