@@ -16,13 +16,13 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32, gzipSync } from "node:zlib";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SCRATCH = path.join(ROOT, "test", "scratch");
 const NODE_24 = Number(process.versions.node.split(".")[0]) >= 24;
 const SUITES = ["test/intake-child.test.mjs", "test/intake-process.test.mjs"];
 const read = (name) => readFileSync(path.join(ROOT, name), "utf8");
@@ -34,7 +34,10 @@ let proc;
 let limits;
 
 before(async () => {
-  base = realpathSync(mkdtempSync(path.join(tmpdir(), "tessera-qa-child-")));
+  // Keep the check self-contained on runners without an OS temp directory.
+  // The target checkout is writable and the harness removes its scratch tree.
+  mkdirSync(SCRATCH, { recursive: true });
+  base = realpathSync(mkdtempSync(path.join(SCRATCH, "tessera-qa-child-")));
   const overlay = path.join(base, "overlay");
   for (const dir of ["intake", "verify"]) {
     mkdirSync(path.join(overlay, "dist", dir), { recursive: true });
@@ -178,6 +181,7 @@ test("isolated children: the focused suites on Node 24, a refusal on anything ol
     return;
   }
   const env = { ...process.env };
+  env.TMPDIR = SCRATCH;
   for (const name of ["NODE_TEST_CONTEXT", "NODE_OPTIONS", "NODE_V8_COVERAGE"]) delete env[name];
   const { status, stdout } = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...SUITES], {
     cwd: path.join(base, "overlay"), env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
