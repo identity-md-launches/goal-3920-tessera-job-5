@@ -10,7 +10,7 @@ import {
 } from "../dist/intake/identity.js";
 
 const actor = { id: "intake-worker" };
-const capability = { id: "intake-capability" };
+const capability = { id: "intake-capability", actorId: actor.id, actions: ["intake.run"], recordTypes: "*" };
 const identity = { actorId: actor.id, capabilityId: capability.id };
 const NOW = "2026-03-01T10:00:00.000Z";
 const digest64 = "a".repeat(64);
@@ -81,12 +81,12 @@ test("canonicalIntakeRequest rejects an invalid action, identity or unexpected f
   assert.throws(() => canonicalIntakeRequest("intake.run", identity, { ...base, path: "\0" }), fails("invalid-request"));
 });
 
-const grant = { id: capability.id, actorId: actor.id, actions: ["intake.run"], recordTypes: "*" };
-const authorizer = createAuthorizer([grant]);
+const authorizer = createAuthorizer([capability]);
 
 test("authorizeIntakeAction denies by default and requires a real grant for a registered action", () => {
   const got = authorizeIntakeAction(authorizer, actor, capability, "intake.run", NOW);
   assert.deepEqual(got, identity);
+  assert.throws(() => authorizeIntakeAction(authorizer, actor, { ...capability }, "intake.run", NOW), fails("denied"));
   assert.throws(() => authorizeIntakeAction(authorizer, actor, capability, "intake.release", NOW), fails("denied"));
   assert.throws(() => authorizeIntakeAction(authorizer, actor, { id: "unknown" }, "intake.run", NOW), fails("denied"));
 });
@@ -121,4 +121,19 @@ test("authorizedIntakeReplay authorizes before reading, then binds digest and id
   await assert.rejects(authorizedIntakeReplay(
     otherReader, authorizer, actor, capability, "intake.run", NOW, "op-1", digest, verify,
   ), fails("operation-ref-reused"));
+});
+
+test("private request digest and receipt pin are independently required for service replay", async () => {
+  const { canonicalDigest } = await import("../dist/persistence/jcs.js");
+  const receipt = { operationRef: "pinned", requestDigest: "b".repeat(64) };
+  const entry = { ...identity, ...receipt };
+  const reader = { operation: async () => entry };
+  const claim = { requestDigest: digest64, settledAt: NOW, receiptDigest: canonicalDigest(receipt) };
+  const replay = row => authorizedIntakeReplay(reader, authorizer, actor, capability, "intake.run",
+    NOW, receipt.operationRef, digest64, async () => receipt, async () => row);
+  assert.deepEqual(await replay(claim), receipt);
+  await assert.rejects(replay(null), fails("operation-ref-reused"));
+  await assert.rejects(replay({ ...claim, requestDigest: receipt.requestDigest }), fails("operation-ref-reused"));
+  await assert.rejects(replay({ ...claim, receiptDigest: digest64 }), fails("incomplete"));
+  await assert.rejects(replay({ ...claim, settledAt: null }), fails("incomplete"));
 });

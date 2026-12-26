@@ -6,8 +6,7 @@
 // up to 1 GiB, with the child's V8 heap fixed at the 64 MiB hard minimum.
 // Peak child heapUsed and external memory are measured inside the child by
 // test-only instrumentation; parent RSS is sampled separately in this process.
-// Publication outcomes are recorded separately; a streaming pass is not a
-// successful-publication claim (see qa/sparse.json limitations).
+// Every run must also commit its disposition and measured manifest.
 // Everything is created under test/scratch and removed afterwards.
 //
 // Set TESSERA_SPARSE_EVIDENCE=<file> to have the measurements written as JSON.
@@ -105,11 +104,9 @@ async function intake(dir, size, poll) {
   assert.equal(observedFiles.length - before <= 1, true);
   assert.equal(inspected.profile, "process");
   assert.equal(inspected.outcome, "completed", JSON.stringify(inspected));
-  // This suite qualifies streaming. Publication is never mocked or silently
-  // treated as successful: record its actual result, and validate persisted
-  // records whenever it succeeds. qa/sparse.json reports the current blocker.
   evidence.publication.push({ operationRef, status: result.status, code: result.error?.code ?? null });
-  const records = result.status !== "succeeded" ? [] : await store.read(async reader => {
+  assert.equal(result.status, "succeeded", result.error?.code ?? result.code);
+  const records = await store.read(async reader => {
     const ledger = await reader.operation(operationRef);
     assert.ok(ledger, "real publication committed an operation");
     return Promise.all(result.receipt.revisions.map(async ref => {
@@ -120,11 +117,9 @@ async function intake(dir, size, poll) {
   });
   const disposition = records.find(r => r.recordType === "intake-disposition");
   const manifest = records.find(r => r.recordType === "package-manifest");
-  if (result.status === "succeeded") {
-    assert.equal(disposition.profile, "process");
-    assert.equal(manifest.basis, "intake-observed");
-  }
-  assert.equal(await service.cancel(operationRef).then(r => r.status), "not-running");
+  assert.equal(disposition.profile, "process");
+  assert.equal(manifest.basis, "intake-observed");
+  assert.equal(await service.cancel(operationRef, actor, capability).then(r => r.status), "not-running");
   return { result, inspection: inspected, records, disposition, manifest, files: observedFiles.slice(before), ms: Date.now() - started, rssStart, rssPeak, statuses };
 }
 

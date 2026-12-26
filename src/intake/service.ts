@@ -19,19 +19,17 @@
  * Options are bound once and frozen; the scanner version and any limits
  * override are validated at construction, never per call.
  */
-import { createReadStream } from "node:fs";
 import {
   ISO_INSTANT_PATTERN, OPERATION_REF_PATTERN, PersistenceError,
   type Authorizer, type ErrorInfo, type Store,
 } from "../persistence/contracts.js";
 import { canonicalDigest } from "../persistence/jcs.js";
 import { verifyOperationReceipt } from "../persistence/operations.js";
-import { createBoundedHash } from "../verify/sha256.js";
 import {
   authorizeIntakeAction, authorizedIntakeReplay, canonicalIntakeRequest, intakeRequestDigest,
   SCANNER_VERSION_PATTERN, type IntakeEmbargo,
 } from "./identity.js";
-import { intakeClaim, intakeProgress, type IntakeFileProgress } from "../persistence/intake-state.js";
+import { claimIntake, intakeClaim, intakeProgress, type IntakeFileProgress } from "../persistence/intake-state.js";
 import {
   assertValidLimits, DEFAULT_INTAKE_LIMITS, type ByteScaledBudget, type IntakeErrorCode, type IntakeLimits,
 } from "./policy.js";
@@ -41,7 +39,7 @@ import type { InspectedFile, IsolationProfile, IsolationRunner } from "./ports.j
 import { createIntakePublication, type IntakePublicationResult } from "./publication.js";
 import { createIntakeRelease, type IntakeReleaseResult, type IntakeReleaseService } from "./release.js";
 import {
-  runIntakeSession, type FreshFileHash, type IntakeSessionDeps, type ReuseCandidate, type SessionFailureCode,
+  INTAKE_SESSION_LIMITS, runIntakeSession, type IntakeHolder, type IntakeSessionDeps, type ReuseCandidate, type SessionFailureCode,
 } from "./session.js";
 
 // ---------------------------------------------------------------------------
@@ -61,8 +59,8 @@ export interface IntakeServiceOptions {
   readonly limits?: IntakeLimits;
   /** Overrides the isolation runner. Defaults to the one process profile. Tests only. */
   readonly runner?: IsolationRunner;
-  /** Overrides the fresh whole-file hash used to validate a reuse candidate. Tests only. */
-  readonly hashFile?: FreshFileHash;
+  /** @deprecated Ignored. Only the isolated runner can establish a fresh member hash. */
+  readonly hashFile?: (path: string, signal: AbortSignal) => Promise<{ sha256: string; size: number }>;
   readonly workLimit?: number;
 }
 
@@ -75,7 +73,6 @@ interface BoundOptions {
   readonly limits: IntakeLimits;
   readonly policyDigest: string;
   readonly runner: IsolationRunner;
-  readonly hashFile: FreshFileHash;
   readonly workLimit?: number;
 }
 
@@ -107,22 +104,6 @@ export function intakePolicyDigest(limits: IntakeLimits): string {
   });
 }
 
-/** Streams the whole file, bounded by `maxFileBytes`, never loading it into memory at once. */
-function defaultHashFile(limits: IntakeLimits): FreshFileHash {
-  const ceiling = limits.maxFileBytes > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(limits.maxFileBytes);
-  return (absolutePath, signal) => new Promise((resolve, reject) => {
-    const hasher = createBoundedHash(ceiling);
-    const stream = createReadStream(absolutePath, { signal });
-    stream.on("data", (chunk: Buffer) => {
-      if (!hasher.update(chunk)) { stream.destroy(); reject(new PersistenceError("limit-exceeded", "File exceeds maxFileBytes")); }
-    });
-    stream.on("error", (error) => reject(error));
-    stream.on("end", () => {
-      try { resolve({ sha256: hasher.finish(), size: hasher.bytesRead }); } catch (error) { reject(error); }
-    });
-  });
-}
-
 function bindOptions(options: IntakeServiceOptions): BoundOptions {
   if (options === null || typeof options !== "object") throw new RangeError("Invalid intake service options");
   if (typeof options.scannerVersion !== "string" || !SCANNER_VERSION_PATTERN.test(options.scannerVersion)) {
@@ -131,7 +112,9 @@ function bindOptions(options: IntakeServiceOptions): BoundOptions {
   if (typeof options.owner !== "string" || !OWNER_PATTERN.test(options.owner)) {
     throw new RangeError("Invalid lease owner token");
   }
-  const limits = options.limits ?? DEFAULT_INTAKE_LIMITS;
+  const supplied = options.limits ?? DEFAULT_INTAKE_LIMITS;
+  const limits = Object.freeze({ ...supplied, time: Object.freeze({ ...supplied.time }),
+    inactivity: Object.freeze({ ...supplied.inactivity }), heap: Object.freeze({ ...supplied.heap }) });
   assertValidLimits(limits);
   const workLimit = options.workLimit;
   if (workLimit !== undefined && (!Number.isSafeInteger(workLimit) || workLimit < 1)) {
@@ -143,7 +126,6 @@ function bindOptions(options: IntakeServiceOptions): BoundOptions {
     scannerVersion: options.scannerVersion, owner: options.owner, limits,
     policyDigest: intakePolicyDigest(limits),
     runner: options.runner ?? createProcessIsolationRunner(),
-    hashFile: options.hashFile ?? defaultHashFile(limits),
     ...(workLimit === undefined ? {} : { workLimit }),
   });
 }
@@ -161,7 +143,7 @@ export interface IntakeStartRequest {
   readonly totalBytes?: bigint;
   readonly encoding?: "stored" | "compressed";
   readonly embargo?: IntakeEmbargo | null;
-  /** Reuses a stored checkpoint instead of inspecting again. Only valid for `kind: "file"`. */
+  /** Optional archive member hint. The child always checks the full package. */
   readonly reuse?: ReuseCandidate;
 }
 
@@ -184,7 +166,8 @@ function requestOf(value: unknown): IntakeStartRequest {
     || (given.totalBytes !== undefined && typeof given.totalBytes !== "bigint")
     || (given.encoding !== undefined && given.encoding !== "stored" && given.encoding !== "compressed")
     || (given.reuse !== undefined && given.kind !== "file")) throw invalid();
-  return given as unknown as IntakeStartRequest;
+  const input = given as unknown as IntakeStartRequest;
+  return { ...input, embargo: input.embargo && { ...input.embargo }, reuse: input.reuse && { ...input.reuse } };
 }
 
 function failureResult(ref: string | null, cause: unknown): IntakeStartResult {
@@ -229,8 +212,8 @@ export type IntakeStatusResult =
 export interface IntakeService {
   start(actor: unknown, capability: unknown, request: unknown): Promise<IntakeStartResult>;
   status(actor: unknown, capability: unknown, request: unknown): Promise<IntakeStatusResult>;
-  /** Aborts a `start` call running in this process for `operationRef`. No effect otherwise. */
-  cancel(operationRef: string): Promise<{ readonly status: "accepted" | "not-running" }>;
+  /** Requires the current intake.run grant and the original actor. Otherwise returns not-running. */
+  cancel(operationRef: string, actor?: unknown, capability?: unknown): Promise<{ readonly status: "accepted" | "not-running" }>;
   release(actor: unknown, capability: unknown, request: unknown): Promise<IntakeReleaseResult>;
 }
 
@@ -245,17 +228,21 @@ export function createIntakeService(options: IntakeServiceOptions): IntakeServic
     ...(bound.workLimit === undefined ? {} : { workLimit: bound.workLimit }),
   });
   /** One abort controller per reference currently running `start` in this process. */
-  const running = new Map<string, AbortController>();
+  const running = new Map<string, {
+    controller: AbortController; digest: string; actorId: string; capabilityId: string;
+    expiresAt: string; inspecting: boolean;
+  }>();
 
   const sessionDeps: IntakeSessionDeps = Object.freeze({
-    transact: (fn) => bound.store.transact(fn as never),
+    transact: <T>(fn: (tx: object) => Promise<T>) => bound.store.transact(fn),
     runner: bound.runner,
     now: bound.clock,
-    hashFile: bound.hashFile,
   });
 
   async function start(actor: unknown, capability: unknown, request: unknown): Promise<IntakeStartResult> {
     let ref: string | null = null;
+    const controller = new AbortController();
+    let unpublished: IntakeHolder | undefined;
     try {
       const given = requestOf(request);
       ref = given.operationRef;
@@ -270,42 +257,47 @@ export function createIntakeService(options: IntakeServiceOptions): IntakeServic
 
       // A durable result already exists: never inspect again.
       const already = await bound.store.read((reader) => authorizedIntakeReplay(
-        reader, bound.authorizer, actor, capability, "intake.run", at, ref!, digest, verifyOperationReceipt,
+        reader, bound.authorizer, actor, capability, "intake.run", instant(bound.clock()), ref!, digest, verifyOperationReceipt, intakeClaim,
       ));
       if (already !== null) return { status: "succeeded", operationRef: ref, replayed: true, receipt: already };
 
-      const budgets = defaultInspectionBudgets(bound.limits);
-      const controller = new AbortController();
-      running.set(ref, controller);
-      let session;
-      try {
-        session = await runIntakeSession(sessionDeps, {
-          operationRef: ref, requestDigest: digest, owner: bound.owner,
-          scannerVersion: bound.scannerVersion, policyDigest: bound.policyDigest,
-          job: {
-            input: {
-              path: given.path, kind: given.kind,
-              ...(given.totalBytes === undefined ? {} : { totalBytes: given.totalBytes }),
-              ...(given.encoding === undefined ? {} : { encoding: given.encoding }),
-            },
-            policy: bound.limits, budgets, cancellation: controller.signal,
-          },
-          ...(given.reuse === undefined ? {} : { reuse: given.reuse }),
-        });
-      } finally {
-        running.delete(ref);
+      const active = running.get(ref);
+      if (active) {
+        if (active.digest !== digest) throw new PersistenceError("operation-ref-reused", "Different intake request");
+        return { status: "active", expiresAt: active.expiresAt };
       }
+      const budgets = defaultInspectionBudgets(bound.limits);
+      const local = { ...identity, controller, digest, inspecting: true,
+        expiresAt: new Date(Date.parse(at) + INTAKE_SESSION_LIMITS.leaseTtlMs).toISOString() };
+      running.set(ref, local);
+      const session = await runIntakeSession(sessionDeps, {
+        onLease: expiresAt => { local.expiresAt = expiresAt; },
+        operationRef: ref, requestDigest: digest, owner: bound.owner,
+        scannerVersion: bound.scannerVersion, policyDigest: bound.policyDigest,
+        job: {
+          input: {
+            path: given.path, kind: given.kind,
+            ...(given.totalBytes === undefined ? {} : { totalBytes: given.totalBytes }),
+            ...(given.encoding === undefined ? {} : { encoding: given.encoding }),
+          },
+          policy: bound.limits, budgets, cancellation: controller.signal,
+        },
+        ...(given.reuse === undefined ? {} : { reuse: given.reuse }),
+      });
+      local.inspecting = false;
 
       if (session.outcome === "active") return { status: "active", expiresAt: session.expiresAt };
       if (session.outcome === "settled") {
         const found = await bound.store.read((reader) => authorizedIntakeReplay(
-          reader, bound.authorizer, actor, capability, "intake.run", instant(bound.clock()), ref!, digest, verifyOperationReceipt,
+          reader, bound.authorizer, actor, capability, "intake.run", instant(bound.clock()), ref!, digest, verifyOperationReceipt, intakeClaim,
         ));
         if (found !== null) return { status: "succeeded", operationRef: ref, replayed: true, receipt: found };
         throw new PersistenceError("incomplete", "Intake claim is settled but its receipt is missing");
       }
       if (session.outcome === "failed") return { status: "running-failed", code: session.code, operationRef: ref };
 
+      unpublished = session.holder;
+      if (controller.signal.aborted) return { status: "running-failed", code: "cancelled", operationRef: ref };
       const projectionInput = projectionInputOf(
         session.files, session.disposition, session.reason, bound, ref, given.embargo, instant(bound.clock()),
       );
@@ -316,11 +308,19 @@ export function createIntakeService(options: IntakeServiceOptions): IntakeServic
         ...(given.embargo == null ? {} : { embargo: given.embargo }),
         projection, owner: session.holder.owner, fence: session.holder.fence,
       });
-      return published.status === "succeeded"
-        ? { ...published, profile: session.profile, reused: session.reused }
-        : published;
+      if (published.status !== "succeeded") return published;
+      unpublished = undefined;
+      return { ...published, profile: session.profile, reused: session.reused };
     } catch (cause) {
       return failureResult(ref, cause);
+    } finally {
+      if (unpublished) {
+        const holder = unpublished;
+        try {
+          await bound.store.transact(tx => claimIntake.lease.relinquish(tx, { ...holder, at: instant(bound.clock()) }));
+        } catch { /* If the store is unavailable the bounded lease expires. Keep the publication error. */ }
+      }
+      if (ref !== null && running.get(ref)?.controller === controller) running.delete(ref);
     }
   }
 
@@ -357,11 +357,16 @@ export function createIntakeService(options: IntakeServiceOptions): IntakeServic
     }
   }
 
-  async function cancel(operationRef: string): Promise<{ status: "accepted" | "not-running" }> {
-    const controller = running.get(operationRef);
-    if (controller === undefined) return { status: "not-running" };
-    controller.abort();
-    return { status: "accepted" };
+  async function cancel(operationRef: string, actor?: unknown, capability?: unknown): Promise<{ status: "accepted" | "not-running" }> {
+    try {
+      const identity = authorizeIntakeAction(bound.authorizer, actor, capability, "intake.run", instant(bound.clock()));
+      const local = running.get(operationRef);
+      if (local?.inspecting && local.actorId === identity.actorId && local.capabilityId === identity.capabilityId) {
+        local.controller.abort();
+        return { status: "accepted" };
+      }
+    } catch { /* Unauthorized callers cannot probe local activity. */ }
+    return { status: "not-running" };
   }
 
   return Object.freeze({

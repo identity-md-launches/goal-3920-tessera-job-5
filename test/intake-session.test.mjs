@@ -190,36 +190,29 @@ test("a retry by the same owner resumes its grant and keeps the fence", async ()
 test("reuse needs a fresh hash and matching path, size, scanner version and policy", async () => {
   const body = "weights";
   const f = file("model.safetensors", body, [{ kind: "tensor-header", detail: "ok" }]);
-  const s = store(), c = clock(), timers = manualTimers();
-  // First run stores the checkpoint, then fails so the claim stays open.
-  await session.runIntakeSession({ transact: s.transact, runner: runner([{ type: "file", file: f }], { profile: "process", outcome: "crashed", code: "unclean-exit" }), now: c.now, timers }, REQ);
-  let hashes = 0;
-  const hashing = (content, size) => async () => { hashes++; return { sha256: sha(content), size: size ?? Buffer.byteLength(content) }; };
-  const reuse = { path: f.path, absolutePath: "/in/model.safetensors" };
-  const cases = [
-    [{ hashFile: hashing(body) }, {}, true],
-    [{ hashFile: hashing("changed") }, {}, false],
-    [{ hashFile: hashing(body, 99) }, {}, false],
-    [{ hashFile: hashing(body) }, { scannerVersion: "scanner-2" }, false],
-    [{ hashFile: hashing(body) }, { policyDigest: sha("p2") }, false],
-    [{ hashFile: hashing(body) }, { reuse: { ...reuse, path: "other.safetensors" } }, false],
-    [{}, {}, false],
-  ];
-  for (const [deps, change, reused] of cases) {
-    const r = runner([], { profile: "process", outcome: "crashed", code: "unclean-exit" });
-    const out = await session.runIntakeSession({ transact: s.transact, runner: r, now: c.now, timers, ...deps }, { ...REQ, reuse, ...change });
-    if (reused) {
-      assert.equal(out.outcome, "completed");
-      assert.equal(out.reused, true);
-      assert.deepEqual(out.files[0].findings, f.findings);
-      assert.equal(r.calls, 0);
-      await s.transact(tx => lease.relinquish(tx, { ...out.holder, at: c.now() }));
-    } else {
-      assert.equal(out.outcome, "failed", JSON.stringify(change));
-      assert.equal(r.calls, 1, "fell back to inspecting");
-    }
+  const reuse = { path: f.path, absolutePath: REQ.job.input.path };
+  for (const [fresh, change, reused] of [
+    [f, {}, true],
+    [file(f.path, "changed", f.findings), {}, false],
+    [{ ...f, size: 99 }, {}, false],
+    [f, { scannerVersion: "scanner-2" }, false],
+    [f, { policyDigest: sha("p2") }, false],
+    [f, { reuse: { ...reuse, path: "other.safetensors" } }, false],
+    [f, { reuse: { ...reuse, absolutePath: "/unrelated" } }, false],
+    [{ ...f, findings: [] }, {}, false],
+  ]) {
+    const s = store(), c = clock(), timers = manualTimers();
+    const deps = { transact: s.transact, now: c.now, timers };
+    const interrupted = runner([{ type: "file", file: f }], { profile: "process", outcome: "crashed", code: "unclean-exit" });
+    assert.equal((await session.runIntakeSession({ ...deps, runner: interrupted }, REQ)).outcome, "failed");
+    const other = file("second", "additional");
+    const r = runner([fresh, other].map(file => ({ type: "file", file })));
+    const out = await session.runIntakeSession({ ...deps, runner: r }, { ...REQ, reuse, ...change });
+    assert.equal(out.outcome, "completed");
+    assert.equal(out.reused, reused);
+    assert.deepEqual(out.files, [fresh, other]);
+    assert.equal(r.calls, 1);
   }
-  assert.ok(hashes >= 6);
 });
 
 test("a stored result that does not validate is never reused", () => {
@@ -272,4 +265,18 @@ test("request bounds may only tighten the defaults", async () => {
   for (const bad of [{ leaseTtlMs: 600_000 }, { maxEvents: 0 }, { maxFiles: 10_001 }, { progressIntervalMs: -1 }]) {
     await assert.rejects(session.runIntakeSession({ transact: s.transact, runner: runner([]), now: c.now, timers }, { ...REQ, ...bad }), RangeError);
   }
+});
+
+test("cancellation during the final lease check cannot hand off a completed inspection", async () => {
+  const s = store(), c = clock(), timers = manualTimers(), controller = new AbortController();
+  const transact = async fn => {
+    const value = await s.transact(fn);
+    if (s.stats.transactions === 2) controller.abort();
+    return value;
+  };
+  const out = await session.runIntakeSession({ transact, runner: runner([]), now: c.now, timers },
+    { ...REQ, job: { ...REQ.job, cancellation: controller.signal } });
+  assert.equal(out.code, "cancelled");
+  assert.equal(out.relinquished, true);
+  assert.equal(timers.fns.size, 0);
 });

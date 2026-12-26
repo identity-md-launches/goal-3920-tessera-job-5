@@ -78,18 +78,11 @@ export const SESSION_CHECKPOINT_VERSION = 1;
 /** A short writer transaction of the durable store; the handle is bound to intake state. */
 export type IntakeTransact = <T>(fn: (tx: object) => Promise<T>) => Promise<T>;
 
-/** Whole-file SHA-256 of a file as it is now (Job 1 hashing), streamed. */
-export type FreshFileHash = (
-  absolutePath: string, signal: AbortSignal,
-) => Promise<{ readonly sha256: string; readonly size: number }>;
-
 export interface IntakeSessionDeps {
   readonly transact: IntakeTransact;
   readonly runner: IsolationRunner;
   /** Trusted UTC clock as an ISO instant with milliseconds; never the package, child or client. */
   readonly now: () => string;
-  /** Needed only for reuse. */
-  readonly hashFile?: FreshFileHash;
   /** Timer seam for tests; defaults to setInterval/clearInterval. */
   readonly timers?: {
     readonly every: (ms: number, fn: () => void) => unknown;
@@ -97,11 +90,11 @@ export interface IntakeSessionDeps {
   };
 }
 
-/** A file whose stored result may be reused instead of inspected again. */
+/** A member whose observations may be reused after isolated inspection. */
 export interface ReuseCandidate {
   /** The relative, NFC path the checkpoint was stored under. */
   readonly path: string;
-  /** Where the file is now, for the fresh hash. */
+  /** Package path for binding the hint. Never opened. */
   readonly absolutePath: string;
 }
 
@@ -113,8 +106,9 @@ export interface IntakeSessionRequest {
   readonly scannerVersion: string;
   readonly policyDigest: string;
   readonly job: InspectionJob;
-  /** For a single-file input: reuse its validated checkpoint instead of running again. */
+  /** Optional member checkpoint hint. The whole package is always inspected. */
   readonly reuse?: ReuseCandidate;
+  readonly onLease?: (expiresAt: string) => void;
   readonly leaseTtlMs?: number;
   readonly renewEveryMs?: number;
   readonly progressIntervalMs?: number;
@@ -212,28 +206,6 @@ export function fileFromCheckpoint(
   });
 }
 
-/**
- * Reuses a stored result: hashes the whole file afresh first, then asks the store
- * for a checkpoint matching that hash, the scanner version and the policy, and
- * finally requires the stored size to equal the fresh size and the result to
- * validate. Null on any mismatch.
- */
-export async function reuseValidatedResult(
-  deps: IntakeSessionDeps, holder: IntakeHolder, candidate: ReuseCandidate,
-  scannerVersion: string, policyDigest: string, signal: AbortSignal,
-): Promise<InspectedFile | null> {
-  if (deps.hashFile === undefined) return null;
-  const fresh = await deps.hashFile(candidate.absolutePath, signal);
-  if (!SHA.test(fresh.sha256) || !Number.isSafeInteger(fresh.size) || fresh.size < 0) return null;
-  const stored = await deps.transact((tx) => reusableIntakeCheckpoint(tx, {
-    operationRef: holder.operationRef, requestDigest: holder.requestDigest, path: candidate.path,
-    sha256: fresh.sha256, scannerVersion, policyDigest,
-  }));
-  if (stored === null || stored.path !== candidate.path || stored.size !== fresh.size || stored.sha256 !== fresh.sha256
-    || stored.scannerVersion !== scannerVersion || stored.policyDigest !== policyDigest) return null;
-  return fileFromCheckpoint(candidate.path, fresh.sha256, fresh.size, stored.result);
-}
-
 // ---------------------------------------------------------------------------
 // Session
 // ---------------------------------------------------------------------------
@@ -298,6 +270,7 @@ export async function runIntakeSession(deps: IntakeSessionDeps, request: IntakeS
     if (renewing || stop !== null) return;
     renewing = true;
     write((tx, at) => lease().renew(tx, { ...fenced, at, ttlMs }))
+      .then(grant => request.onLease?.(grant.expiresAt))
       .catch(() => undefined)
       .finally(() => { renewing = false; });
   });
@@ -318,22 +291,10 @@ export async function runIntakeSession(deps: IntakeSessionDeps, request: IntakeS
   };
 
   try {
-    // 3a. Reuse: a single-file input whose stored result matches the file as it is now.
-    if (request.reuse !== undefined && request.job.input.kind === "file") {
-      const reused = await reuseValidatedResult(deps, holder, request.reuse, request.scannerVersion, request.policyDigest, controller.signal);
-      if (stop !== null) return await failed((stop as SessionStop).code);
-      if (reused !== null) {
-        await write((tx, at) => lease().assert(tx, { ...fenced, at }));
-        timers.cancel(timer);
-        outer?.removeEventListener("abort", onOuter);
-        return {
-          outcome: "completed", profile: "process", disposition: "observed", files: Object.freeze([reused]), reused: true,
-          holder, takenOver: acquisition.takenOver, resumed: acquisition.resumed,
-        };
-      }
-    }
-
-    // 3b. Inspect through the isolation runner.
+    request.onLease?.(acquisition.lease.expiresAt);
+    // Only the isolated runner can establish current membership and hashes.
+    // A hit saves a checkpoint write. It never short-circuits final input checks.
+    let reused = false;
     const files: InspectedFile[] = [];
     const lastAt = new Map<string, { ms: number; phase: string }>();
     let events = 0;
@@ -354,8 +315,22 @@ export async function runIntakeSession(deps: IntakeSessionDeps, request: IntakeS
       } else if (event.type === "file") {
         if (files.length >= maxFiles) { fail("files-exceeded"); throw stop; }
         const file = event.file;
-        files.push(file);
         const result = checkpointResult(file);
+        if (request.reuse?.absolutePath === request.job.input.path && request.reuse.path === file.path) {
+          const stored = await write(tx => reusableIntakeCheckpoint(tx, {
+            operationRef, requestDigest, path: file.path, sha256: file.sha256,
+            scannerVersion: request.scannerVersion, policyDigest: request.policyDigest,
+          }));
+          if (stored && stored.size === file.size && canonicalize(stored.result) === canonicalize(result)) {
+            const previous = fileFromCheckpoint(file.path, file.sha256, file.size, stored.result);
+            if (previous) {
+              files.push(previous);
+              reused = true;
+              return;
+            }
+          }
+        }
+        files.push(file);
         if (Buffer.byteLength(canonicalize(result as never), "utf8") <= INTAKE_SESSION_LIMITS.maxCheckpointBytes) {
           await write((tx, at) => lease().saveCheckpoint(tx, {
             ...fenced, at, path: file.path, sha256: file.sha256, size: file.size,
@@ -369,17 +344,19 @@ export async function runIntakeSession(deps: IntakeSessionDeps, request: IntakeS
     const outcome = await deps.runner.run({ ...request.job, cancellation: controller.signal }, sink);
     await chain;
     if (stop !== null) return await failed((stop as SessionStop).code, outcome.profile);
+    if (controller.signal.aborted) return await failed("cancelled", outcome.profile);
     if (outcome.outcome !== "completed") return await failed(outcome.code, outcome.profile);
     const terminal = end as Extract<InspectionEvent, { type: "end" }> | null;
     if (terminal === null || terminal.outcome !== outcome.value.outcome) return await failed("result-invalid", outcome.profile);
     // The holder must still be live at the moment the result is handed over.
     await write((tx, at) => lease().assert(tx, { ...fenced, at }));
+    if (controller.signal.aborted) return await failed("cancelled", outcome.profile);
     timers.cancel(timer);
     outer?.removeEventListener("abort", onOuter);
     return {
       outcome: "completed", profile: outcome.profile, disposition: outcome.value.outcome,
       ...(outcome.value.reason === undefined ? {} : { reason: outcome.value.reason }),
-      files: Object.freeze(files.slice()), reused: false, holder,
+      files: Object.freeze(files.slice()), reused, holder,
       takenOver: acquisition.takenOver, resumed: acquisition.resumed,
     };
   } catch (error) {

@@ -52,9 +52,16 @@ export interface IntakePublicationService {
   publish(actor: unknown, capability: unknown, request: unknown): Promise<IntakePublicationResult>;
 }
 
-const instant = (value: string): boolean => typeof value === "string"
+const isInstant = (value: string): boolean => typeof value === "string"
   && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
   && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+
+function instant(value: string, previous?: string): string {
+  if (!isInstant(value) || (previous !== undefined && value < previous)) {
+    throw new PersistenceError("unavailable", "Invalid publication clock");
+  }
+  return value;
+}
 
 function safeFailure(cause: unknown): PersistenceError {
   const allowed = cause instanceof PersistenceError ? cause.code : "internal";
@@ -93,7 +100,7 @@ function publicWrite(projection: IntakeProjection, operationRef: string) {
     expectedHeads[subject] = null;
   }
   for (const row of projection.sealed) {
-    if (!row || typeof row !== "object" || !instant(row.releaseAt) || !row.payload
+    if (!row || typeof row !== "object" || !isInstant(row.releaseAt) || !row.payload
       || row.payload.recordType !== "finding" || typeof row.payload.findingId !== "string"
       || Object.hasOwn(expectedHeads, row.payload.findingId)) throw new PersistenceError("invalid-request", "Invalid intake projection");
     if (!validateFindingRecord(row.payload).valid) throw new PersistenceError("invalid-record", "Invalid sealed Finding");
@@ -146,6 +153,7 @@ export function createIntakePublication(options: IntakePublicationOptions): Inta
     async publish(actor: unknown, capability: unknown, request: unknown): Promise<IntakePublicationResult> {
       let ref: string | null = null;
       let committed = false;
+      let expectedDigest: string | undefined;
       try {
         const given = requestOf(request);
         ref = given.operationRef;
@@ -157,10 +165,11 @@ export function createIntakePublication(options: IntakePublicationOptions): Inta
           ...(given.embargo == null ? {} : { embargo: given.embargo }),
         });
         const digest = intakeRequestDigest(canonical);
+        expectedDigest = digest;
         const { write, budgetRequest } = publicWrite(given.projection, ref);
         checkWriteRequest(budgetRequest, limits);
         const receipt = await store.transact(async tx => {
-          const now = instant(clock());
+          const now = instant(clock(), at);
           const current = authorizeIntakeAction(authorizer, actor, capability, ACTION, now);
           if (current.actorId !== identity.actorId || current.capabilityId !== identity.capabilityId) throw new PersistenceError("denied", "Intake identity changed");
           const claim = await intakeClaim(tx, ref!);
@@ -174,7 +183,7 @@ export function createIntakePublication(options: IntakePublicationOptions): Inta
           }
           const applied = await applyIntakeCreate(tx, write, {
             authorizer, actor, capability, action: ACTION, identity, limits, workLimit,
-            clock: () => { const latest = instant(clock()); if (latest < now) throw new PersistenceError("unavailable", "The clock moved backwards"); return latest; },
+            clock: () => instant(clock(), now),
           });
           committed = true;
           await claimIntake.lease.settle(tx, { operationRef: ref!, requestDigest: digest, owner: given.owner,
@@ -190,7 +199,7 @@ export function createIntakePublication(options: IntakePublicationOptions): Inta
             const identity = authorizeIntakeAction(authorizer, actor, capability, ACTION, at);
             const found = await store.read(async reader => {
               const claim = await intakeClaim(reader, ref!);
-              if (claim === null) return null;
+              if (claim === null || claim.requestDigest !== expectedDigest) return null;
               return replay(reader, claim, identity);
             });
             if (found) return found;

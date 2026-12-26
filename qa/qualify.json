@@ -1,0 +1,367 @@
+{
+  "baseCommit": "86e7ba12c6bd4057a53b194c7a877e80388a013b",
+  "baseTree": "87f89ed261525a1aa09eb04481d973a49747c42a",
+  "trunk": "2bdf92c14f1ea5b71d074705b1a83e8d34fc4c22",
+  "productTree": "cdeb7f3a268fc1764681ab19f10f1ffdbedd590a",
+  "productPaths": 69,
+  "sha256": {
+    "docs/contracts/records.md": "75fce41f48232aed227e7f2b53410ad1c5b5ca7f0036bb276f629c899cc5ea88",
+    "schemas/finding-record.v1.schema.json": "5c2db9e33a41ecc0e24bb946fcf5f2752d5ce52b3b527cf6fa9f8d719c223852",
+    "schemas/intake-disposition-record.v1.schema.json": "489044fcbd2a08e75d398a55fe5cb39078600c1eab5e06b45b0c776c5f6d03e3",
+    "scripts/test-postgres.mjs": "b975b1878d908724a8cded72756e7e8d2428689015b7929eedaaab0bce3a735b",
+    "src/contracts/canonical/index.ts": "30e16539305924e248f0ec221b66085058677d9a5ef781e0dad7f2e91782ed93",
+    "src/contracts/canonical/intake.ts": "fba6eecc3cd945725f1e4109b617fb4a03c3003098f10e0a118ca75e007377a8",
+    "src/contracts/canonical/record-set.ts": "c2c65194439d7e4a02a2dc34f466ca1635f5bbd43ca32b9d758fe8d60692e95f",
+    "src/contracts/canonical/records.ts": "55d57ef4e45f9f9fce242fc16612b0cc2f1a710e66d0143823a32412238cfdf3",
+    "src/intake/child.ts": "eaa1f672acd018fc9416826d2a0e998013687e953ca39fecc2bbd47e36674a5e",
+    "src/intake/gguf.ts": "255d952bb0f7bc3064400ae134f88f4e60fdd01d93b04e9894dda1ca3ef069f6",
+    "src/intake/identity.ts": "06f11542de87af1bc6926bd48716563a9b7dae1b34c83bd72b409479ba22b6c4",
+    "src/intake/index.ts": "afc43d1c2ca293dee4e70a7a2af1dbb7870f267f12d6b37d0578816b18b03e78",
+    "src/intake/input.ts": "02ff1f39d124bb60701c5c705f83c3caa7a1791d23db3ef74a849f0782a1f9fe",
+    "src/intake/inspection.ts": "51889c2c6cbbfb76db0daa363a40d73f3339dbf94be5f0be51415fc4e89a0f15",
+    "src/intake/paths.ts": "7b819cf56ffd67262d8a0f8a635ae7c0b217bcdb7dd4481e2a520a94cef30444",
+    "src/intake/pickle.ts": "5ad69b36a418a8e0c94b98d8a2f19fe5158eec56e911fb77d075106567a2ad0a",
+    "src/intake/policy.ts": "4e73721b80f982a05efb5a74286ccbef9e6b8de3bfa63e6cb01bbb7536d61cb8",
+    "src/intake/ports.ts": "bd56ce20cc96c4864388b47b962f907d2c62cd827d3c8d4f1ca7bd1c570dd092",
+    "src/intake/process-protocol.ts": "c9ec663167a6522fdea3364b8b8801764952c5063bab53c5c6ec2b690f38163c",
+    "src/intake/process.ts": "73e15115c362603e4e669054fec6d196e81e23acec889f8b5ab9ffc6463d6356",
+    "src/intake/projection.ts": "48ffdbb87cf6ae9eb933da149c75a2579c9ec42aacc1fa7d9dde88e2e789623c",
+    "src/intake/publication.ts": "c6754fd160ba01ebda53448cdaa86b43254f2a83e2240838b8dfdc2b5aac953f",
+    "src/intake/release.ts": "a1e83d0468db4f46da6ddfafd8a4f3e63f77e08cb76a92928d3103de32563d95",
+    "src/intake/safetensors.ts": "f05469246c9ed97c47cf9a612a1bfba602d3369b9a4f7526b7dc52e91ed3e69f",
+    "src/intake/service.ts": "18e897d138d3a1e104fd205cb3af812c86db0360babc0d5912a7538825a25578",
+    "src/intake/session.ts": "f7101dff69e1aea424b4c48d8b841dcef94390f5767758c0941998fb75f1e964",
+    "src/intake/tar.ts": "6fde884abda78ac170f19fd22dea60b97f480dc336cbd281621fe2f62a013022",
+    "src/intake/zip.ts": "143101427d0fefdb2929d9754c72c7fdef4cd9b14036f512b664b33d1fd33645",
+    "src/persistence/authz.ts": "910fff0d45377b990646653e75b299fb170f86cb983ea524e75421736256561b",
+    "src/persistence/contracts.ts": "3e0c3d506ee65b969f53c9c6e5e3e7fbba22fd0f975b8d5f0f323a9ce71510f1",
+    "src/persistence/intake-state.ts": "6178f0ce74d3505fd0aa82ae0c4d69a7222a30b588e96024225f3abb05eb67b4",
+    "src/persistence/memory-store.ts": "4eb5fbd68333f1920947fd3b4c94348b2641c631243041f693b6c19b513b7c71",
+    "src/persistence/operations.ts": "dc4ff7071b31e505756a41e6b0af800f2b30c6dbfe92e056052a536cb7c846b7",
+    "src/persistence/postgres/index.ts": "a6b5069397230b6c3109ecef72cd060cbd3a26b8b2d59af36124a17e93bee972",
+    "src/persistence/postgres/intake-state.ts": "a9a9b0322bba63880ada0aa26a8ab861a13e8642234758e9a62e99eb0568b3a8",
+    "src/persistence/postgres/migrations.ts": "5e0b0c7032c37e489eb500e54cd2eef5425a77a42df6665ec32054677d258df7",
+    "src/persistence/references.ts": "9e0eca9f042fb33cb04ba12f99ef857872d6ba982e5162e1d6539f6b9e5000e4",
+    "src/persistence/validation.ts": "287ba490713e81564efe25e3417c675de9229f4b508bb9c66b7704cc60223031",
+    "src/verify/index.ts": "76b30912688667cd15d8cb560a45304c0bd18d1fb3a8f3ba8fd8edb7ecbb2fd4",
+    "src/verify/sha256.ts": "caf2349d541360c7593fdcdee479430263cf350730c6f1e3a4932f2f95b8d569",
+    "test/intake-adapters.test.mjs": "2e46e2680422d15c7ade7a39fdac0859e09583c9eca60dab684360613c589ff5",
+    "test/intake-child.test.mjs": "237d8cc8a9d4f676cd3642988cc450d5fe28259707ccc87ad389505fc1bce944",
+    "test/intake-gguf.test.mjs": "f997eff60cc858515573bafde177eaf45adb0769f2e66de7c0556025e40a17d3",
+    "test/intake-hash.test.mjs": "0bbcd2593beaff116bbf98ec8f57b98203940d115a51937c1703ba8e1fb50635",
+    "test/intake-hostile.test.mjs": "cdabdc79e412896da2d14aba6920b2fb9370a5bfaae125e9e8b51da6627acc49",
+    "test/intake-identity.test.mjs": "024c249ecff5dd367b502bd246254d3f6abd4536aba10a4300295183850cec1b",
+    "test/intake-input.test.mjs": "6928b45ffa7fd23641f6606deef41c34dcbd9ad4a57db38af514f6f5686653fc",
+    "test/intake-inspection.test.mjs": "d4a467f28c2c4a6374fe51a79b1c500b3a49988d97d8081244e31410d15540b1",
+    "test/intake-leases.test.mjs": "24df232ae96c713ea8f75e68eb229092ee518c0c8d3e32cd2c34c279591a62f1",
+    "test/intake-limits.test.mjs": "dd0d8a0a0259cc01d55466c0b1500800bdfd818cb299c93698013dd6ee2b771d",
+    "test/intake-operations.test.mjs": "792296a771317fc98361013b2e3de96e07c1815754d84b8e0a72712ffee1505e",
+    "test/intake-pickle.test.mjs": "f72a57b694bc6124b7adcbc6c5b51952ff563917e0ff7ad545f4594d7abedc87",
+    "test/intake-policy.test.mjs": "3d9cd8dba42dcb0d4ed67a3b8ae3ac0ef6704fc7c7e15b28ef76f1b1e20f86e9",
+    "test/intake-privacy.test.mjs": "4956bd6e5fb80bdb8095d8242af4d5ccb25ab2becb6c0b568549d6518853bed7",
+    "test/intake-private.test.mjs": "740e15284818563358162760febb22b4cc209460a8159b3583b1aef3af9616da",
+    "test/intake-process.test.mjs": "6a9c5d3c27c8266f0fae4a098feaa18e51ac47ef8e0f8b882f64a6af128432bd",
+    "test/intake-projection.test.mjs": "63e62560cc87cae2e6276a68d74a7ac8bb78fde75b5890531db8e25df3641006",
+    "test/intake-publication.test.mjs": "9407be6293d49067fe152974225acd18dbaab30fc6af77f35853a1b8327d014f",
+    "test/intake-records.test.mjs": "59df399b736a895ecb8f2dfdbf61f482986277a2a574f2b718fc23157fb8e449",
+    "test/intake-release.test.mjs": "532183f8b60f5e075cc63dfd8aec5c825c82bc8bf1b7e0fe437e49eb3eba5f23",
+    "test/intake-safetensors.test.mjs": "5b1fbe3f2f736ed7710e6adf4710f820ed18986fe00f5f86872003e8830f098e",
+    "test/intake-session.test.mjs": "0897dfd74d7e039b7c7d0a9162c9b35871ae0544e1e57c729c02129782ce22b7",
+    "test/intake-sparse.test.mjs": "ec9f041a4ea3625cd6409dbacc19989a5e560035c94d60ffb033b215e8246c1d",
+    "test/intake-tar.test.mjs": "13916e4338ac10f95a0c02e1fd605f3168cf171c3bc9ad2e40f0680138cd2d0c",
+    "test/intake-zip.test.mjs": "2b516704d676d8b5802ee57e0261cf078793dfbad0cd338706a60ec76e8a008e",
+    "test/support/intake-adapters.mjs": "a122566ff5c2b04c47b91fea9212be588ccf7573d6960516a0ea67f02492ab6a",
+    "test/support/intake-hostile.mjs": "94169a89cf58d90efcaad4f16496c742f5fc5d28a26d3e104c7854f2c21e331a",
+    "test/support/intake-privacy.mjs": "6967938220c4a443a4f46d7f6345e8cb4e7f009e92c52ab1dc54d19fac1e5d74",
+    "test/support/intake-sparse.mjs": "8cc63a4bb38f7e5f746c7a4b9d8236bf162ec2c646b4ab2e789ef3926d6ff438"
+  },
+  "target": "intake-final/qualify",
+  "assembly": "Verified codeload git get-tar-commit-id and pristine git write-tree before overlay. Copied src, schemas, docs, scripts and test except scratch onto that base and indexed those product paths only. No upstream tests replaced or deleted. The public migration file retains its byte-identical upstream prefix. Neither dependency locks nor the offline guard changed.",
+  "runtime": {
+    "node": "24.21.0",
+    "npm": "11.19.0",
+    "liveUrl": false,
+    "fixtureDirectory": "short /proc/self/cwd/t alias into scratch assembly, realpath before input grants"
+  },
+  "changed": [
+    "src/intake/identity.ts",
+    "src/intake/publication.ts",
+    "src/intake/service.ts",
+    "src/intake/session.ts",
+    "src/persistence/intake-state.ts",
+    "test/intake-adapters.test.mjs",
+    "test/intake-identity.test.mjs",
+    "test/intake-operations.test.mjs",
+    "test/intake-privacy.test.mjs",
+    "test/intake-publication.test.mjs",
+    "test/intake-session.test.mjs",
+    "test/intake-sparse.test.mjs",
+    "qa/qualify.mjs",
+    "qa/qualify.json"
+  ],
+  "review": {
+    "source": "qa/audit.md, independent pre-freeze audit of 7528b500b840891b078433d3a301eac68d969f6b",
+    "B1": "Resolved. Publication passes validated UTC strings through authorization, seal and settlement, rejecting invalid and decreasing times. Publication, adapter and privacy tests cover stale fence, rollback, lost reply, sealed release and public dispositions.",
+    "B2": "Resolved. The typed FindingRecord goes through the same bounded canonical JSON round trip in opaque as other sealed payloads. Parent file stream removed. Generic transaction callback preserves T. Clean strict typecheck and build.",
+    "H1": "Resolved. Only a fresh child file event matching the package hint and member name can hit a checkpoint. Store checks claim, hash, scanner and policy. Session also checks size and canonical observations. Real interrupted two-member tar, changed second member, unrelated path, cold and stale cases, and mid-read mutations covered.",
+    "H2": "Resolved. Reauthorize and compare the private request to the claim, then verify the public operation and compare its receipt to the pin in the same snapshot. Memory and PGlite exercise identical retry, changed request, changed and revoked grants and uncertain commit. Identity tests reject a bad or missing pin.",
+    "H3": "Resolved. Per-service reference ownership through publication, conditional cleanup, live expiry updates and fenced relinquishment after failed publication. Simultaneous, conflicting and denied starts, cancellation and takeover covered.",
+    "M1": "Resolved. cancel(operationRef, actor, capability) requires fresh intake.run and matching actor and capability IDs. Unknown, missing, expired, different and copied grants cannot cancel or identify the run. Tested in intake-adapters.",
+    "M2": "Resolved. Positive cases use issued handles. Copied handles fail. Concurrent replay verifies the settled receipt and skips resealing. Stale seal still fails. Unknown actions are exercised even with both actions registered."
+  },
+  "commands": [
+    {
+      "command": "npm run install:offline",
+      "exit": 0,
+      "packages": 25
+    },
+    {
+      "command": "npm run build",
+      "exit": 0
+    },
+    {
+      "command": "node --test test/intake-{identity,operations,publication,session,adapters,privacy,hostile}.test.mjs",
+      "exit": 0,
+      "tests": 92,
+      "pass": 90,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 2,
+      "todo": 0
+    },
+    {
+      "command": "TESSERA_SPARSE_EVIDENCE=../series.json node --test test/intake-{identity,publication,sparse}.test.mjs",
+      "exit": 0,
+      "tests": 17,
+      "pass": 17,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    {
+      "command": "node --test test/intake-{adapters,privacy,operations}.test.mjs",
+      "exit": 0,
+      "tests": 64,
+      "pass": 64,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    {
+      "command": "TESSERA_STRICT_RUNTIME=1 npm run check",
+      "exit": 1,
+      "tests": 1943,
+      "pass": 1942,
+      "fail": 1,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0,
+      "tree": "30c68e11895e636a541df94a92e455be1fd6d2c7",
+      "failure": "test/pg-client-socket.test.mjs:78:1, listen at 70:12 via 68:9 and 79:16. Sandbox EPERM on Unix socket. Optional intake socket fixture also unavailable. No product assertion failures."
+    },
+    {
+      "command": "TESSERA_STRICT_RUNTIME=1 npm run check -- test/pg-client-socket.test.mjs",
+      "exit": 0,
+      "tests": 1,
+      "pass": 1,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    {
+      "command": "TESSERA_SPARSE_EVIDENCE=../series2.json node --test test/intake-{identity,operations,publication,session,adapters,privacy,hostile,sparse}.test.mjs",
+      "exit": 0,
+      "tests": 102,
+      "pass": 102,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    {
+      "command": "node --test qa/{identity,session,publish,claims,adapters}.mjs",
+      "exit": 0,
+      "tests": 35,
+      "pass": 35,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    {
+      "command": "node --test qa/qualify.mjs",
+      "exit": 0,
+      "tests": 3,
+      "pass": 3,
+      "fail": 0,
+      "skipped": 0
+    }
+  ],
+  "strict": {
+    "command": "TESSERA_STRICT_RUNTIME=1 npm run check",
+    "exit": 0,
+    "tests": 1945,
+    "pass": 1945,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0,
+    "todo": 0,
+    "testFiles": 70,
+    "durationMs": 410897.151112
+  },
+  "sparse": {
+    "runs": [
+      {
+        "bytes": 67108864,
+        "allocatedBytes": 8192,
+        "ms": 297,
+        "sha256": "e66b267ed36cda79f6a73806ef5926674ae519a358868fd98d1538645dffa1be",
+        "independentStreamSha256": "e66b267ed36cda79f6a73806ef5926674ae519a358868fd98d1538645dffa1be",
+        "child": {
+          "heapUsedPeak": 7503280,
+          "heapTotalPeak": 11051008,
+          "externalPeak": 25601286,
+          "arrayBuffersPeak": 23282735,
+          "rssPeak": 78336000,
+          "samples": 112,
+          "heapFlag": "--max-old-space-size=40",
+          "semiSpaceFlag": "--max-semi-space-size=8"
+        },
+        "parent": {
+          "rssStart": 130220032,
+          "rssPeak": 132513792,
+          "rssGrowth": 2293760
+        }
+      },
+      {
+        "bytes": 268435456,
+        "allocatedBytes": 8192,
+        "ms": 896,
+        "sha256": "c218de52f6f41a98c8150185d94b8154c1811bdf1284b83248f607fd981f46db",
+        "independentStreamSha256": "c218de52f6f41a98c8150185d94b8154c1811bdf1284b83248f607fd981f46db",
+        "child": {
+          "heapUsedPeak": 6898104,
+          "heapTotalPeak": 11575296,
+          "externalPeak": 25601286,
+          "arrayBuffersPeak": 23282735,
+          "rssPeak": 79126528,
+          "samples": 423,
+          "heapFlag": "--max-old-space-size=40",
+          "semiSpaceFlag": "--max-semi-space-size=8"
+        },
+        "parent": {
+          "rssStart": 186793984,
+          "rssPeak": 186793984,
+          "rssGrowth": 0
+        }
+      },
+      {
+        "bytes": 1073741824,
+        "allocatedBytes": 8192,
+        "ms": 3267,
+        "sha256": "652a18b483c25eed424b494d25fe5d31cfea7dd1c1eca4e89c3e62fbdaf39424",
+        "independentStreamSha256": "652a18b483c25eed424b494d25fe5d31cfea7dd1c1eca4e89c3e62fbdaf39424",
+        "child": {
+          "heapUsedPeak": 7462112,
+          "heapTotalPeak": 11575296,
+          "externalPeak": 25601286,
+          "arrayBuffersPeak": 23283167,
+          "rssPeak": 79335424,
+          "samples": 1671,
+          "heapFlag": "--max-old-space-size=40",
+          "semiSpaceFlag": "--max-semi-space-size=8"
+        },
+        "parent": {
+          "rssStart": 213082112,
+          "rssPeak": 213737472,
+          "rssGrowth": 655360
+        }
+      }
+    ],
+    "mutations": [
+      {
+        "mutation": "overwrite",
+        "bytes": 268435456,
+        "mutatedAtBytesRead": 79691776,
+        "outcome": "rejected",
+        "reasonCode": "intake/input-changed"
+      },
+      {
+        "mutation": "replacement",
+        "bytes": 268435456,
+        "mutatedAtBytesRead": 80740352,
+        "outcome": "rejected",
+        "reasonCode": "intake/input-changed"
+      },
+      {
+        "mutation": "truncation",
+        "bytes": 268435456,
+        "mutatedAtBytesRead": 80740352,
+        "outcome": "rejected",
+        "reasonCode": "intake/input-changed"
+      }
+    ],
+    "progress": {
+      "polls": 128,
+      "distinctBytesDone": [
+        0,
+        331350016,
+        671088640,
+        1010827264,
+        1073741824
+      ],
+      "bytesTotal": 1073741824
+    },
+    "publication": [
+      {
+        "operationRef": "op-sparse-1",
+        "status": "succeeded",
+        "code": null
+      },
+      {
+        "operationRef": "op-sparse-2",
+        "status": "succeeded",
+        "code": null
+      },
+      {
+        "operationRef": "op-sparse-3",
+        "status": "succeeded",
+        "code": null
+      },
+      {
+        "operationRef": "op-sparse-4",
+        "status": "succeeded",
+        "code": null
+      },
+      {
+        "operationRef": "op-sparse-5",
+        "status": "succeeded",
+        "code": null
+      },
+      {
+        "operationRef": "op-sparse-6",
+        "status": "succeeded",
+        "code": null
+      }
+    ]
+  },
+  "boundsBytes": {
+    "heapCap": 67108864,
+    "heapUsedPeak": 25165824,
+    "heapUsedSpread": 4194304,
+    "externalPeak": 50331648,
+    "externalSpread": 8388608,
+    "parentRssGrowth": 134217728
+  },
+  "limitations": [
+    "Pre-freeze product tree. No freeze, bundled commit, SHA256SUMS verification, post-freeze independent review, hosted CI or live PostgreSQL version claims. Later targets own these.",
+    "The strict rerun and focused socket retry needed Unix socket permission outside the default sandbox. The original network guard remained enabled. The first focused run skipped two missing-action checks. Subsequent runs test an unknown action with the real registry.",
+    "Checkpoint reuse saves a write and reuses matching observations. It still performs the entire child scan. The deprecated hashFile option is ignored. Worker owners must be distinct across concurrent service instances.",
+    "The earlier out-of-scope qa/service.mjs expects uncredentialed cancellation at lines 223 and 248. It was left unchanged and is outside npm run check. The assembled adapter tests require a current grant.",
+    "Sparse evidence is from the final focused suite with instrumentation in the scratch child only. It samples up to 1 GiB and is not a TiB throughput measurement. Process permissions and mutation checks do not provide an atomic filesystem snapshot."
+  ],
+  "remainingProductFailures": []
+}

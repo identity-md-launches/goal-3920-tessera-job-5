@@ -1,7 +1,5 @@
 // These tests use existing Job 2 artifacts to exercise the Job 3 internal port.
-// Success cases run once the capability component registers intake actions. To
-// check them in isolation, register only those names in a SECOND scratch copy's
-// CAPABILITY_ACTIONS and rebuild there. Never modify the real registry in this item.
+// Use the assembled registry. Also exercise an unknown action when both names are present.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -206,7 +204,7 @@ function suite(name, open) {
   }
 
   it("missing actions cannot be bypassed even by an always-allow authorizer", async store => {
-    const action = ["intake.run", "intake.release"].find(name => !registered(name));
+    const action = ["intake.run", "intake.release"].find(name => !registered(name)) ?? "intake.unknown";
     const auth = authorization(action);
     const before = await store.read(dump);
     await assert.rejects(store.transact(async tx => {
@@ -215,7 +213,7 @@ function suite(name, open) {
     }), fails("denied"));
     assert.equal(auth.calls.length, 0);
     await noEffects(store, "absent", before);
-  }, ["intake.run", "intake.release"].every(registered) ? "both intake actions are registered" : false);
+  });
 
   it("authentication is repeated at commit and requires stable actor and capability IDs", async store => {
     for (const decision of [
@@ -295,14 +293,20 @@ function suite(name, open) {
   it("concurrent transactions commit one receipt and replay the other", async store => {
     const input = request("concurrent", [artifact(1)]);
     const results = await Promise.all([0, 1].map(() => store.transact(async tx => {
-      await claimIntake(tx, claimInput(input.operationRef));
+      const { claim } = await claimIntake(tx, claimInput(input.operationRef));
       const result = await applyIntakeCreate(tx, input, authorization().options);
+      if (claim.settledAt !== null) {
+        assert.equal(result.replayed, true);
+        assert.deepEqual(await verifyOperationReceipt(tx, await tx.operation(input.operationRef)), result.receipt);
+        return result;
+      }
       await sealIntakeFinding(tx, sealInput(input.operationRef));
       await settleIntake(tx, claimInput(input.operationRef));
       return result;
     })));
     assert.deepEqual(results.map(result => result.replayed).sort(), [false, true]);
     assert.deepEqual(results[0].receipt, results[1].receipt);
+    await assert.rejects(store.transact(tx => sealIntakeFinding(tx, sealInput(input.operationRef))), fails("invalid-request"));
     assert.deepEqual(await store.read(reader => reader.counts()), { revisions: 1, subjects: 1, operations: 1, events: 1 });
     assert.equal((await store.transact(tx => consumeDueIntakeFindings(tx, { now: LATER }))).length, 1);
   }, needs("intake.run"));

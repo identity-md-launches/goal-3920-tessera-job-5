@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { realpath, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -55,7 +55,7 @@ async function backend(t, kind, dir) {
 }
 
 async function conformance(t, kind) {
-  const dir = await mkdtemp(join(tmpdir(), "intake-adapters-"));
+  const dir = await mkdtemp(join(await realpath(tmpdir()), "intake-adapters-"));
   let db;
   t.after(async () => {
     try { await db?.store.close(); }
@@ -100,11 +100,11 @@ async function conformance(t, kind) {
     const cancelled = await paused(api, req, runner, async () => {
       assert.deepEqual(await status(api, req), expected);
       assert.deepEqual(await status(api, { ...req, path: dir }), { status: "unknown" });
-      assert.equal((await service().cancel(req.operationRef)).status, "not-running");
-      assert.equal((await api.cancel(req.operationRef)).status, "accepted");
+      assert.equal((await service().cancel(req.operationRef, actor, grant)).status, "not-running");
+      assert.equal((await api.cancel(req.operationRef, actor, grant)).status, "accepted");
     });
     assert.deepEqual(cancelled, { status: "running-failed", operationRef: req.operationRef, code: "cancelled" });
-    assert.equal((await api.cancel(req.operationRef)).status, "not-running");
+    assert.equal((await api.cancel(req.operationRef, actor, grant)).status, "not-running");
     assert.equal((await db.store.read(dump)).counts.operations, 0);
     if (db.client) {
       assert.deepEqual(await history(), before);
@@ -142,6 +142,10 @@ async function conformance(t, kind) {
     const runner = inspection(entries);
     const api = peer(runner);
     assert.equal((await api.start(actor, null, req)).status, "denied");
+    const replacement = { ...grant, id: "replacement" };
+    const rotated = service(runner, { authorizer: createAuthorizer([replacement]) });
+    assert.equal((await rotated.start(actor, grant, req)).status, "denied");
+    assert.equal((await rotated.start(actor, replacement, req)).status, "conflict");
     assert.equal((await start(api, { ...req, path: dir })).status, "conflict");
     const replay = succeeded(await start(api, req));
     assert.equal(replay.replayed, true);
@@ -155,11 +159,10 @@ async function conformance(t, kind) {
       const req = { ...request(changed ? "changed" : "same"), kind: "file" };
       const path = req.operationRef;
       await writeFile(req.path, "old");
-      // Script only the inspection events. The service performs its own fresh
-      // hash against this file. Archive membership is outside this fixture.
+      // Both attempts receive fresh member hashes through the isolation port.
       const runner = inspection([[path, "old"]], true);
       const api = service(runner);
-      const stopped = await paused(api, req, runner, () => api.cancel(req.operationRef));
+      const stopped = await paused(api, req, runner, () => api.cancel(req.operationRef, actor, grant));
       assert.equal(stopped.code, "cancelled");
       const retry = { ...req, reuse: { path, absolutePath: req.path } };
       const bytes = changed ? "new" : "old";
@@ -172,7 +175,7 @@ async function conformance(t, kind) {
       assert.equal(next.calls, 0);
       const result = succeeded(await start(peer(next), retry));
       assert.equal(result.reused, !changed);
-      assert.equal(next.calls, Number(changed));
+      assert.equal(next.calls, 1, "a checkpoint cannot replace package inspection");
       const rows = (await db.store.read(dump)).revisions;
       const manifest = rows.find(r => r.operationRef === req.operationRef && r.record.recordType === "package-manifest");
       assert.equal(manifest.record.components[0].fingerprints[0].digest, digest(bytes));
@@ -184,10 +187,13 @@ async function conformance(t, kind) {
     const runner = inspection(entries, true);
     const api = service(runner);
     const stopped = await paused(api, req, runner, async () => {
+      assert.equal((await start(api, { ...req, path: dir })).status, "conflict");
+      assert.equal((await api.cancel(req.operationRef)).status, "not-running");
+      assert.equal((await api.cancel(req.operationRef, actor, { ...grant })).status, "not-running");
       const duplicate = await start(api, req);
       assert.equal(runner.calls, 1);
       assert.equal(duplicate.status, "active");
-      assert.equal((await api.cancel(req.operationRef)).status, "accepted");
+      assert.equal((await api.cancel(req.operationRef, actor, grant)).status, "accepted");
     });
     assert.equal(stopped.code, "cancelled");
   });
@@ -243,7 +249,7 @@ async function conformance(t, kind) {
     } finally {
       if (db.client) await db.client.query("ALTER TABLE tessera_operations DROP CONSTRAINT fail_intake");
     }
-    now = new Date(Date.parse(now) + 60_000).toISOString();
+    // A failed publisher relinquishes the fence without waiting for its expiry.
     succeeded(await start(peer(inspection(entries)), req));
     assert.equal((await db.store.read(dump)).counts.operations, snapshot.counts.operations + 1);
   });
@@ -269,3 +275,85 @@ test("intake service on PostgreSQL (PGlite)", t => conformance(t, "pglite"));
 if (!process.env.TESSERA_OFFLINE_CHECK && process.env.TESSERA_PG_URL?.trim()) {
   test("intake service on live PostgreSQL", t => conformance(t, "live"));
 }
+
+test("only the starting identity with a current grant can cancel a local run", async t => {
+  const store = createMemoryStore();
+  t.after(() => store.close());
+  const expiring = { ...grant, expiresAt: at(1) };
+  const alternate = { ...grant, id: "alternate" };
+  const other = { ...grant, id: "other", actorId: "other" };
+  const runner = inspection([["a", "one"]], true);
+  let now = at(0);
+  const api = createIntakeService({ store, authorizer: createAuthorizer([expiring, alternate, other]),
+    owner: "worker", scannerVersion, runner, clock: () => now });
+  const req = { operationRef: "protected", path: "/package", kind: "directory" };
+  const pending = api.start(actor, expiring, req);
+  try {
+    await Promise.race([runner.reached, pending.then(result => assert.fail(result.status))]);
+    assert.equal((await api.cancel("unknown", actor, expiring)).status, "not-running");
+    assert.equal((await api.cancel(req.operationRef, actor, alternate)).status, "not-running");
+    assert.equal((await api.cancel(req.operationRef, { id: other.actorId }, other)).status, "not-running");
+    now = expiring.expiresAt;
+    assert.equal((await api.cancel(req.operationRef, actor, expiring)).status, "not-running");
+  } finally { runner.resume(); }
+  assert.equal((await pending).status, "denied", "inspection finished but commit was reauthorized");
+  assert.equal((await store.read(dump)).counts.operations, 0);
+});
+
+test("resuming a tar after its first checkpoint inspects every current member in the child", async t => {
+  const { tarArchive } = await import("./support/intake-hostile.mjs");
+  const { createProcessIsolationRunner } = await import("../dist/intake/process.js");
+  const dir = await mkdtemp(join(await realpath(tmpdir()), "resume-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createMemoryStore();
+  t.after(() => store.close());
+  const path = join(dir, "model.tar");
+  const archive = second => writeFile(path, tarArchive([{ name: "a", data: "one" }, { name: "b", data: second }]));
+  const real = createProcessIsolationRunner();
+  let parentReads = 0;
+  const options = { store, authorizer, owner: "worker", scannerVersion, clock: () => at(0),
+    hashFile: async () => { parentReads++; throw Error("parent read"); } };
+  for (const related of [true, false]) {
+    const req = { operationRef: related ? "matching" : "unrelated", path, kind: "file" };
+    await archive("old");
+    const api = createIntakeService({ ...options, runner: {
+      run: (job, emit) => real.run(job, async event => {
+        await emit(event);
+        if (event.type === "file" && event.file.path === "a") {
+          assert.equal((await api.cancel(req.operationRef, actor, grant)).status, "accepted");
+        }
+      }),
+    } });
+    assert.equal((await start(api, req)).code, "cancelled");
+    await archive("new");
+    const reuse = { path: "a", absolutePath: related ? path : join(dir, "does-not-exist") };
+    const retry = succeeded(await start(createIntakeService(options), { ...req, reuse }));
+    assert.equal(retry.reused, related);
+    const rows = (await store.read(dump)).revisions.filter(row => row.operationRef === req.operationRef);
+    const manifest = rows.find(row => row.record.recordType === "package-manifest").record;
+    assert.deepEqual(manifest.components.map(c => c.fingerprints[0].digest), [digest("one"), digest("new")]);
+  }
+  assert.equal(parentReads, 0);
+});
+
+test("simultaneous local starts retain one inspector through publication and one receipt", { timeout: 5000 }, async t => {
+  const store = createMemoryStore();
+  t.after(() => store.close());
+  const runner = inspection([["member", "value"]], true);
+  const api = createIntakeService({ store, authorizer, owner: "worker", scannerVersion, runner, clock: () => at(0) });
+  const req = { operationRef: "simultaneous", path: "/package", kind: "directory" };
+  const attempts = [start(api, req), start(api, req)];
+  try {
+    assert.equal((await Promise.race(attempts)).status, "active");
+    await runner.reached;
+    assert.equal(runner.calls, 1);
+    assert.equal((await start(api, { ...req, path: "/other" })).status, "conflict");
+    assert.equal((await api.start(actor, { ...grant }, req)).status, "denied");
+  } finally { runner.resume(); }
+  const results = await Promise.all(attempts);
+  const winner = succeeded(results.find(result => result.status === "succeeded"));
+  assert.equal(winner.replayed, false);
+  assert.deepEqual(succeeded(await start(api, req)).receipt, winner.receipt);
+  assert.equal(runner.calls, 1);
+  assert.equal((await store.read(dump)).counts.operations, 1);
+});

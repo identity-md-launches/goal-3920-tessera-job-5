@@ -10,8 +10,8 @@ import { projectIntake } from "../dist/intake/projection.js";
 import { canonicalIntakeRequest, intakeRequestDigest } from "../dist/intake/identity.js";
 
 const actor = { id: "publisher" };
-const capability = { id: "run" };
-const authorizer = createAuthorizer([{ id: capability.id, actorId: actor.id, actions: ["intake.run"], recordTypes: "*" }]);
+const capability = { id: "run", actorId: actor.id, actions: ["intake.run"], recordTypes: "*" };
+const authorizer = createAuthorizer([capability]);
 const at = "2026-03-04T00:00:00.000Z";
 const hash = value => createHash("sha256").update(value).digest("hex");
 const base = { operationRef: "publish-1", path: "model", scannerVersion: "scanner-1", policyDigest: hash("policy"), totalBytes: 9n };
@@ -89,4 +89,19 @@ test("transaction failure rolls back records, seals, and settlement", async () =
   assert.equal((await store.read(reader => intakeClaim(reader, req.operationRef))).settledAt, null);
   // The failed transaction left the same lease and reference available for retry.
   assert.equal((await publication.publish(actor, capability, req)).status, "succeeded");
+});
+
+test("invalid dates and clock rollback cannot authorize or commit a publication", async () => {
+  for (const readings of [
+    ["2026-02-30T00:00:00.000Z"],
+    [at, "invalid"],
+    ["2026-03-04T00:00:01.000Z", at],
+    [at, "2026-03-04T00:00:01.000Z", at],
+  ]) {
+    const { store, req } = await setup();
+    const publication = createIntakePublication({ store, authorizer, clock: () => readings.shift() ?? at });
+    assert.equal((await publication.publish(actor, capability, req)).status, "unavailable");
+    assert.equal((await store.read(reader => reader.counts())).revisions, 0);
+    assert.equal((await store.read(reader => intakeClaim(reader, req.operationRef))).settledAt, null);
+  }
 });

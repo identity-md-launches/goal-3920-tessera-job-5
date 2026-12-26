@@ -205,12 +205,29 @@ export function authorizeIntakeAction(
 export async function authorizedIntakeReplay(
   reader: StoreReader, authorizer: Authorizer, actor: unknown, capability: unknown, action: IntakeAction, at: string,
   operationRef: string, digest: string, verify: (reader: StoreReader, entry: LedgerEntry) => Promise<OperationReceipt>,
+  // Private intake requests and public records.create requests have different digests.
+  claimFor?: (reader: StoreReader, ref: string) => Promise<{
+    requestDigest: string; settledAt: string | null; receiptDigest?: string;
+  } | null>,
 ): Promise<OperationReceipt | null> {
   const identity = authorizeIntakeAction(authorizer, actor, capability, action, at);
   const entry = await reader.operation(operationRef);
-  if (entry === null) return null;
-  if (entry.requestDigest !== digest || entry.actorId !== identity.actorId || entry.capabilityId !== identity.capabilityId) {
-    throw reused();
+  const claim = await claimFor?.(reader, operationRef);
+  if (claim && claim.requestDigest !== digest) throw reused();
+  if (entry === null) {
+    if (claim?.settledAt) throw new PersistenceError("incomplete", "Missing intake receipt");
+    return null;
   }
-  return verify(reader, entry);
+  if (entry.actorId !== identity.actorId || entry.capabilityId !== identity.capabilityId) throw reused();
+  if (!claimFor) {
+    if (entry.requestDigest !== digest) throw reused();
+    return verify(reader, entry);
+  }
+  if (!claim) throw reused();
+  if (!claim.settledAt || !claim.receiptDigest) throw new PersistenceError("incomplete", "Unsettled intake receipt");
+  const receipt = await verify(reader, entry);
+  if (sha256Hex(canonicalize(receipt)) !== claim.receiptDigest) {
+    throw new PersistenceError("incomplete", "Intake receipt does not match");
+  }
+  return receipt;
 }

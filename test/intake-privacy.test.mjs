@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { realpath, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -34,7 +34,7 @@ const policyDigest = intakePolicyDigest(DEFAULT_INTAKE_LIMITS);
 async function exercise(t, open) {
   const store = await open();
   t.after(() => store.close());
-  const root = await mkdtemp(join(tmpdir(), "intake-privacy-"));
+  const root = await mkdtemp(join(await realpath(tmpdir()), "intake-privacy-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const logs = [];
   for (const method of ["log", "debug", "info", "warn", "error", "trace", "dir"]) {

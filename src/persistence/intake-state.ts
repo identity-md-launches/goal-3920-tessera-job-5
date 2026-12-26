@@ -18,6 +18,7 @@
  * not as separate exports, so the module's export surface stays as it was. See
  * the "Leases" section for the calls a facade must make and await.
  */
+import type { FindingRecord } from "../contracts/canonical/index.js";
 import { ISO_INSTANT_PATTERN, OPERATION_REF_PATTERN, PersistenceError, type JsonValue } from "./contracts.js";
 import { canonicalize, sha256Hex } from "./jcs.js";
 
@@ -515,7 +516,10 @@ export async function reusableIntakeCheckpoint(tx: object, input: {
  * replay cannot publish twice. The same id with other content is refused.
  */
 export async function sealIntakeFinding(tx: object, input: {
-  readonly sealId: string; readonly operationRef: string; readonly payload: JsonValue;
+  readonly sealId: string; readonly operationRef: string;
+  /** A validated Finding has no string index signature. Both inputs pass through
+   * the same bounded canonical JSON round trip in opaque() before storage. */
+  readonly payload: JsonValue | FindingRecord;
   readonly sealedAt: string; readonly releaseAt: string;
   /** Required together when sealing for a leased claim. */
   readonly requestDigest?: string; readonly owner?: string; readonly fence?: number;
