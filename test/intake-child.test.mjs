@@ -7,6 +7,7 @@ import {
   appendFileSync, closeSync, cpSync, ftruncateSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync,
   renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -204,9 +205,28 @@ describe("inspection child", { timeout: 300_000 }, () => {
     await refuses(hard, "intake/link-rejected");
 
     const special = directory({});
-    // Reading a FIFO would block for ever, so a timely rejection also shows that it was not opened for reading.
-    assert.equal(spawnSync("mkfifo", [path.join(special, "pipe")]).status, 0);
-    await refuses(special, "intake/special-file-rejected");
+    // Reading a FIFO would block for ever, so a timely rejection also shows that it was not opened for
+    // reading. Node cannot make one, so it is a case where the system's mkfifo works.
+    if (spawnSync("mkfifo", [path.join(special, "pipe")]).status === 0) await refuses(special, "intake/special-file-rejected");
+    // A Unix socket is a special file Node can make itself, where a sandbox lets it bind one. It is
+    // bound by a relative name, so a long checkout path cannot exceed the socket address limit.
+    const socket = directory({});
+    const server = createServer();
+    const cwd = process.cwd();
+    process.chdir(socket);
+    let bound = false;
+    try {
+      bound = await new Promise((resolve) => { server.once("error", () => resolve(false)); server.listen("socket", () => resolve(true)); });
+    } finally {
+      process.chdir(cwd);
+    }
+    if (bound) {
+      try {
+        await refuses(socket, "intake/special-file-rejected");
+      } finally {
+        await new Promise((resolve) => { server.close(resolve); });
+      }
+    }
 
     const colliding = directory({ "caf\u00e9": "1", "cafe\u0301": "2" });
     if (readdirSync(colliding).length === 2) await refuses(colliding, "intake/path-collision");
@@ -216,7 +236,7 @@ describe("inspection child", { timeout: 300_000 }, () => {
     const x = Buffer.from("x");
     const zeros = Buffer.alloc(8 * MiB);
     for (const [bytes, reason] of [
-      [tar([["../up", x]]), "intake/path-traversal"], [tar([["/abs", x]]), "intake/path-absolute"], [tar([["l", Buffer.alloc(0), "2", "/etc/passwd"]]), "intake/link-rejected"],
+      [tar([["../up", x]]), "intake/path-traversal"], [tar([["/abs", x]]), "intake/path-absolute"], [tar([["l", Buffer.alloc(0), "2", "../outside"]]), "intake/link-rejected"],
       [tar([["d", Buffer.alloc(0), "3"]]), "intake/special-file-rejected"], [tar([["caf\u00e9", x], ["cafe\u0301", x]]), "intake/path-collision"],
       [zip([["../up", x]]), "intake/path-traversal"], [zip([["caf\u00e9", x], ["cafe\u0301", x]]), "intake/path-collision"],
       [gzipSync(tar([["bomb", zeros]])), "intake/compression-ratio"], [zip([["bomb", zeros]]), "intake/compression-ratio"],

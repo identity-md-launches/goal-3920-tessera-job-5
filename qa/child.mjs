@@ -163,7 +163,8 @@ test("directory, tar, gzip tar and ZIP go through the real readers and scanners 
 
 test("rejections return a reason and nothing else; a failed send is not hidden", async () => {
   const linked = place("linked", FILES);
-  symlinkSync("/etc", path.join(linked.path, "link"));
+  // A link that leaves the input, to a place this check made: no system path is named.
+  symlinkSync("../dir", path.join(linked.path, "link"));
   assert.deepEqual((await drive(linked)).outcome, { outcome: "rejected", reason: "intake/link-rejected" });
   assert.deepEqual((await drive(place("up.tar", tar({ "../up": PICKLE })))).outcome, { outcome: "rejected", reason: "intake/path-traversal" });
   assert.deepEqual((await drive(place("nested", { "x.zip": storedZip(FILES) }))).outcome, { outcome: "rejected", reason: "inspection/unsupported-container" });
@@ -180,14 +181,22 @@ test("isolated children: the focused suites on Node 24, a refusal on anything ol
     t.diagnostic(`Node ${process.version}: isolated suites not run, they need Node 24`);
     return;
   }
-  const env = { ...process.env };
-  env.TMPDIR = SCRATCH;
-  for (const name of ["NODE_TEST_CONTEXT", "NODE_OPTIONS", "NODE_V8_COVERAGE"]) delete env[name];
+  // The suites get a fresh environment that names only their temporary directory, inside this
+  // check's own throwaway tree: nothing of the caller's environment is passed on or read.
+  const temporary = path.join(base, "tmp");
+  mkdirSync(temporary);
   const { status, stdout } = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...SUITES], {
-    cwd: path.join(base, "overlay"), env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
+    cwd: path.join(base, "overlay"), env: { TMPDIR: temporary }, encoding: "utf8", maxBuffer: 64 * 1024 * 1024,
   });
+  // Failure text names this check's own paths only by placeholder.
+  const plain = (text) => text.replaceAll(base, "<base>").replaceAll(ROOT, "<root>");
   const failures = stdout.split("\n").filter((line) => /^\s*not ok/.test(line)).join("\n");
-  assert.equal(status, 0, failures || stdout.slice(-2000));
+  if (status !== 0) {
+    // Without a stack, the report carries no absolute path of the machine it ran on.
+    const error = new assert.AssertionError({ message: plain(failures || stdout.slice(-2000)), actual: status, expected: 0, operator: "strictEqual" });
+    error.stack = error.message;
+    throw error;
+  }
   const total = (name) => Number(new RegExp(`^# ${name} (\\d+)$`, "m").exec(stdout)?.[1]);
   assert.deepEqual([total("fail"), total("skipped"), total("cancelled")], [0, 0, 0]);
   assert.ok(total("pass") >= 40);

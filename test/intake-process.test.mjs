@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { getEventListeners } from "node:events";
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, openSync, closeSync, ftruncateSync, readFileSync, readdirSync, readlinkSync, realpathSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, openSync, closeSync, ftruncateSync, readFileSync, realpathSync,
   rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -25,11 +25,10 @@ import {
 const DIST = path.resolve(import.meta.dirname, "../dist");
 const MiB = 1024 * 1024;
 const limits = DEFAULT_INTAKE_LIMITS;
-const linux = process.platform === "linux";
 
 const FIXTURE = String.raw`
 import { createHash } from "node:crypto";
-import { constants as C, openSync, closeSync } from "node:fs";
+import { constants as C, openSync, closeSync, fstatSync } from "node:fs";
 import { open, readdir, lstat } from "node:fs/promises";
 import { createBoundedHash } from "../verify/sha256.js";
 
@@ -113,11 +112,25 @@ export async function runInspection({ input, limits, emit }) {
         kill: await attempt(() => process.kill(process.ppid, 0)),
         eval: await attempt(() => (0, eval)("1")),
         globals: [typeof fetch, typeof WebSocket, typeof require, typeof process.stdin].join(),
-        env: JSON.stringify(process.env),
+        env: Object.keys(process.env).length,
         argv: process.argv.length + ":" + process.execArgv.filter((a) => /^--(import|require|inspect|allow)/.test(a)).length,
         limit: typeof limits.maxFileBytes + limits.maxFileBytes,
       };
       await emit(file("probe", [JSON.stringify(seen)]));
+      return { outcome: "observed" };
+    }
+    case "fds": {
+      // The kinds of the descriptors this process holds: pipes, sockets and character devices are
+      // expected; an open file or directory would be state inherited from the parent.
+      const held = [];
+      for (let fd = 0; fd < 1024; fd += 1) {
+        let stats;
+        try { stats = fstatSync(fd); } catch (error) { if (error.code !== "EBADF") held.push(fd + ":" + error.code); continue; }
+        if (stats.isFile() || stats.isDirectory() || stats.isSymbolicLink() || stats.isBlockDevice()) {
+          held.push(fd + ":" + (stats.isFile() ? "file" : stats.isDirectory() ? "directory" : "other"));
+        }
+      }
+      await emit(file("fds", [JSON.stringify({ held, env: Object.keys(process.env).length })]));
       return { outcome: "observed" };
     }
     case "hang": await emit(file("pid", [process.pid])); setInterval(() => {}, 1000); return new Promise(() => {});
@@ -189,17 +202,6 @@ async function run(target, options, sink = () => {}, module = adapter) {
 
 const failed = (outcome, code) => ({ profile: "process", outcome, code });
 const pidOf = (event) => Number(event.file.findings[0].detail);
-// The /proc entry of `pid`, also when /proc belongs to an outer PID namespace.
-function procEntry(pid) {
-  let best = { depth: 0 };
-  for (const name of readdirSync("/proc").filter((entry) => /^\d+$/.test(entry))) {
-    try {
-      const ids = /^NSpid:\s+(.*)$/m.exec(readFileSync(`/proc/${name}/status`, "utf8"))[1].split(/\s+/);
-      if (Number(ids.at(-1)) === pid && ids.length > best.depth) best = { depth: ids.length, path: `/proc/${name}` };
-    } catch { /* gone, or not readable */ }
-  }
-  return best.path;
-}
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 before(async () => {
@@ -349,10 +351,14 @@ describe("isolation", { timeout: 120_000 }, () => {
     const dir = input("none");
     const sibling = `${dir}-sibling`;
     writeFileSync(sibling, "secret");
+    // Only places this test created outside the grant are probed, never anything of the host.
+    const elsewhere = path.join(base, "elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(path.join(elsewhere, "secret"), "secret");
     const probe = `const t=(f)=>{try{f();return "allowed"}catch(e){return e.code}};const fs=require("fs");console.log(JSON.stringify({
       own:t(()=>fs.readFileSync(${JSON.stringify(path.join(dir, "scenario"))})),
       sibling:t(()=>fs.readFileSync(${JSON.stringify(sibling)})), parent:t(()=>fs.readdirSync(${JSON.stringify(path.dirname(dir))})),
-      runtime:t(()=>fs.readFileSync(process.execPath)), passwd:t(()=>fs.readFileSync("/etc/passwd")),
+      elsewhere:t(()=>fs.readFileSync(${JSON.stringify(path.join(elsewhere, "secret"))})), base:t(()=>fs.readdirSync(${JSON.stringify(base)})),
       write:t(()=>fs.writeFileSync(${JSON.stringify(path.join(dir, "new"))},"x")), remove:t(()=>fs.unlinkSync(${JSON.stringify(path.join(dir, "scenario"))})),
       spawn:t(()=>{const r=require("child_process").spawnSync(process.execPath,["-v"]);if(r.error)throw r.error}),
       worker:t(()=>new (require("worker_threads").Worker)("1",{eval:true})), addon:t(()=>process.dlopen({exports:{}},"/x.node")),
@@ -362,7 +368,7 @@ describe("isolation", { timeout: 120_000 }, () => {
     const { heap, ...seen } = JSON.parse(stdout);
     const no = "ERR_ACCESS_DENIED";
     assert.deepEqual(seen, {
-      own: "allowed", sibling: no, parent: no, runtime: no, passwd: no, write: no, remove: no, spawn: no, worker: no,
+      own: "allowed", sibling: no, parent: no, elsewhere: no, base: no, write: no, remove: no, spawn: no, worker: no,
       addon: "ERR_DLOPEN_DISABLED", wasi: no, inspector: no, eval: "EvalError",
     });
     assert.equal(heap, 64);
@@ -379,14 +385,15 @@ describe("isolation", { timeout: 120_000 }, () => {
     mkdirSync(`${sibling}-dir`);
     symlinkSync(sibling, path.join(dir, "link"));
     symlinkSync(outside, path.join(dir, "dirlink"));
-    const saved = { ...process.env };
+    const names = ["TESSERA_SECRET", "NODE_V8_COVERAGE", "NODE_OPTIONS"];
+    const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
     let events;
     let result;
     try {
       Object.assign(process.env, { TESSERA_SECRET: "x", NODE_V8_COVERAGE: path.join(base, "coverage"), NODE_OPTIONS: "--allow-child-process --no-warnings" });
       ({ events, result } = await run(dir));
     } finally {
-      for (const name of ["TESSERA_SECRET", "NODE_V8_COVERAGE", "NODE_OPTIONS"]) {
+      for (const name of names) {
         if (saved[name] === undefined) delete process.env[name]; else process.env[name] = saved[name];
       }
     }
@@ -399,26 +406,23 @@ describe("isolation", { timeout: 120_000 }, () => {
       fileAsDirectory: "ENOTDIR,ENOTDIR", guardLink: "intake/link-rejected,intake/link-rejected",
       guardOutside: `${no},${no}`, guardParent: no, guardWrite: `${no},${no}`, net: no, http: no, dns: no, child: no, worker: no, module: no, data: no, unlisted: no,
       getBuiltin: no, binding: no, kill: no, eval: "EvalError", globals: "undefined,undefined,undefined,undefined",
-      env: "{}", argv: "2:1", limit: `bigint${limits.maxFileBytes}`,
+      env: 0, argv: "2:1", limit: `bigint${limits.maxFileBytes}`,
     });
     assert.ok(!existsSync(path.join(dir, "new")));
   });
 
-  test("the child process holds only its pipes and an empty environment", { skip: !linux && "needs /proc" }, async () => {
+  test("the child process holds only its pipes and an empty environment", async () => {
+    // A descriptor the parent holds open while the child starts must not reach it. The child reports
+    // the kinds of its own descriptors, so nothing outside the test is consulted.
     const leaked = openSync(path.join(base, "trusted/package.json"), "r");
-    const controller = new AbortController();
-    let seen;
+    let outcome;
     try {
-      await run(input("hang"), { cancellation: controller.signal }, (event) => {
-        const proc = procEntry(pidOf(event));
-        const fds = readdirSync(`${proc}/fd`).map((fd) => { try { return readlinkSync(`${proc}/fd/${fd}`); } catch { return "closed"; } });
-        seen = { environ: readFileSync(`${proc}/environ`, "utf8"), files: fds.filter((fd) => fd.startsWith("/") && fd !== "/dev/null") };
-        controller.abort();
-      });
+      outcome = await run(input("fds"));
     } finally {
       closeSync(leaked);
     }
-    assert.deepEqual(seen, { environ: "", files: [] });
+    assert.equal(outcome.result.outcome, "completed");
+    assert.deepEqual(JSON.parse(outcome.events[0].file.findings[0].detail), { held: [], env: 0 });
   });
 
   test("refuses ambiguous, overbroad and unavailable grants without starting anything", async () => {
@@ -430,10 +434,12 @@ describe("isolation", { timeout: 120_000 }, () => {
       [link, "grant-ambiguous"], [path.join(link, "scenario"), "grant-ambiguous"], [`${dir}/`, "grant-ambiguous"], [`${dir}/../x`, "grant-ambiguous"],
       ["relative", "grant-ambiguous"], ["", "grant-ambiguous"], [path.join(base, "a*b"), "grant-ambiguous"], [path.join(base, "a,b"), "grant-ambiguous"],
       [path.join(base, "a\nb"), "grant-ambiguous"], [`${dir}\0`, "grant-ambiguous"], ["/", "grant-overbroad"], ["/usr", "grant-overbroad"],
-      [realpathSync(tmpdir()), "grant-overbroad"], [realpathSync(homedir()), "grant-overbroad"], [path.dirname(process.execPath), "grant-overbroad"],
+      [realpathSync(tmpdir()), "grant-overbroad"], [path.dirname(process.execPath), "grant-overbroad"],
       [path.join(base, "trusted"), "grant-overbroad"], [path.join(dir, "missing"), "input-unavailable"], [path.join(dir, "scenario"), "input-unavailable"],
     ];
-    if (linux) cases.push(["/proc/self/fd", "grant-ambiguous"], [procEntry(process.pid), "grant-overbroad"]);
+    // The home directory is protected as well; it is a case only where this account's home resolves.
+    const home = (() => { try { return realpathSync(homedir()); } catch { return undefined; } })();
+    if (home !== undefined && home !== path.parse(home).root) cases.push([home, "grant-overbroad"]);
     for (const [target, code] of cases) {
       assert.deepEqual((await run(target)).result, failed("refused", code), target);
     }
@@ -751,9 +757,8 @@ describe("lifecycle", { timeout: 120_000 }, () => {
     const { stdout } = spawnSync(process.execPath, ["--input-type=module", "-"], { input: script, encoding: "utf8" });
     const pid = Number(stdout.trim());
     assert.ok(pid > 0, stdout);
-    // An orphan stays visible as a zombie until init reaps it, which counts as dead.
-    const zombie = () => { try { return /\) Z/.test(readFileSync(`${procEntry(pid)}/stat`, "utf8")); } catch { return false; } };
-    for (let i = 0; i < 100 && alive(pid) && !zombie(); i += 1) await sleep(20);
-    assert.ok(!alive(pid) || zombie());
+    // The orphan's exit is observed by signal 0 alone; init reaps it once it has exited.
+    for (let i = 0; i < 500 && alive(pid); i += 1) await sleep(20);
+    assert.equal(alive(pid), false);
   });
 });
