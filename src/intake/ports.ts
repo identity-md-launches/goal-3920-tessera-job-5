@@ -8,7 +8,7 @@
  * process needs to load any schema or persistence code to satisfy it.
  */
 
-import type { IntakeLimits } from "./policy.js";
+import type { IntakeErrorCode, IntakeLimits } from "./policy.js";
 import type { ValidatedPath } from "./paths.js";
 
 /** Cooperative cancellation, checked between bounded units of work. Never used to force-kill a thread. */
@@ -177,14 +177,14 @@ export interface InspectionFileEvent {
 }
 
 /**
- * The one terminal event. `reason` is a fixed code, present exactly when the
+ * The one terminal event. `reason` is a policy code, present exactly when the
  * outcome is `rejected`. It is delivered only once the isolated inspection has
  * also shut down cleanly, so a consumer that saw it holds a complete result.
  */
 export interface InspectionEndEvent {
   readonly type: "end";
   readonly outcome: "observed" | "rejected";
-  readonly reason?: string;
+  readonly reason?: IntakeErrorCode;
 }
 
 export type InspectionEvent = InspectionProgressEvent | InspectionFileEvent | InspectionEndEvent;
@@ -200,6 +200,7 @@ export interface InspectionInput {
   /**
    * Total bytes when known. Budgets scale from it at launch. Without it, a
    * directory's budgets are sized for the package cap, since its total is not known.
+   * A file's own size is the least its budgets are sized for, whatever is stated here.
    */
   readonly totalBytes?: bigint;
   /**

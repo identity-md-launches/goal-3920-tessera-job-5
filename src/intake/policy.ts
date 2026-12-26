@@ -22,7 +22,11 @@ export const MAX_ACCOUNTABLE_BYTES = 16n * TiB;
  */
 export const MAX_WALL_CLOCK_MS = 36 * 60 * 60 * 1000;
 
-/** Stable, machine-readable intake rejection codes. Never renumber or reuse; add new codes instead. */
+/**
+ * Stable, machine-readable intake rejection codes. Never renumber or reuse; add new codes instead.
+ * This is the whole vocabulary: a rejection that crosses the process boundary uses it too, so
+ * every rejection a child can report is one a disposition can record.
+ */
 export const INTAKE_ERROR_CODES = [
   "intake/path-absolute",
   "intake/path-drive",
@@ -44,6 +48,11 @@ export const INTAKE_ERROR_CODES = [
   "intake/header-too-large",
   "intake/limit-invalid",
   "intake/counter-overflow",
+  "intake/input-changed",
+  "intake/format-invalid",
+  "intake/format-unsupported",
+  "intake/read-failed",
+  "intake/result-too-large",
 ] as const;
 
 export type IntakeErrorCode = (typeof INTAKE_ERROR_CODES)[number];
@@ -199,7 +208,7 @@ export function assertValidLimits(limits: IntakeLimits): void {
  * 88 260 931 ms (about 24.5 hours). That is above a 24-hour day, so the cap is
  * 36 hours (`MAX_WALL_CLOCK_MS`): 4 TiB fits with room for slower storage.
  * Inactivity is separate: one minute with no forward progress, plus one
- * millisecond per 64 MiB proven, capped at 15 minutes.
+ * millisecond per 64 MiB proven (125 536 ms at 4 TiB), capped at 15 minutes.
  * Heap is sized at launch from the planned bytes; it saturates at 2 GiB.
  * Chunk and worker overrides allow tuning while bounding a single read to
  * 1/16 of the default base heap and fan-out to four times the default.

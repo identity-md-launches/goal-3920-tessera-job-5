@@ -1,20 +1,26 @@
 // Budget check for the intake process profile and its policy (Job 5, target "budgets").
 //
-// Builtins only, on the checkout alone: no build, no dependencies, no network.
-// The real sources in src/intake are transpiled into a temporary tree with the
-// Node builtin `module.stripTypeScriptTypes` (transform mode) and imported from
-// there. Expected values come from independent BigInt arithmetic written here,
+// Builtins only, on the checkout alone: no build, no dependencies, no network,
+// no child process, and nothing written to disk, so it needs no temporary
+// directory. The real sources in src/intake are transpiled in memory with the Node
+// builtin `module.stripTypeScriptTypes` and imported as data: modules. Expected values come from independent BigInt arithmetic written here,
 // and the source text is cross-checked against the same constants.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { after, before, test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { before, test } from "node:test";
 
-const repo = fileURLToPath(new URL("../", import.meta.url));
-const MODULES = ["intake/policy", "intake/ports", "intake/paths", "intake/process-protocol", "intake/process"];
+const source = (name) => readFileSync(new URL(`../src/intake/${name}.ts`, import.meta.url), "utf8");
+const urls = new Map();
+/** The data: URL of one module, with its relative imports already replaced by theirs. Equal text is one module instance. */
+function moduleUrl(name) {
+  if (!urls.has(name)) {
+    const code = stripTypeScriptTypes(source(name), { mode: "transform" })
+      .replace(/(\bfrom\s*)"\.\/([a-z-]+)\.js"/g, (_, from, other) => `${from}${JSON.stringify(moduleUrl(other))}`);
+    urls.set(name, `data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
+  }
+  return urls.get(name);
+}
 
 const KiB = 1024n;
 const MiB = KiB * KiB;
@@ -29,29 +35,17 @@ const expectedWall = (bytes) => {
   return wall > H36 ? H36 : wall;
 };
 
-let work;
 let policy;
 let protocol;
 let proc;
 let limits;
 
 before(async () => {
-  work = mkdtempSync(path.join(tmpdir(), "tessera-budgets-"));
-  writeFileSync(path.join(work, "package.json"), '{"type":"module"}');
-  for (const name of MODULES) {
-    const source = readFileSync(path.join(repo, "src", `${name}.ts`), "utf8");
-    const target = path.join(work, `${name}.js`);
-    mkdirSync(path.dirname(target), { recursive: true });
-    writeFileSync(target, stripTypeScriptTypes(source, { mode: "transform" }));
-  }
-  const load = (name) => import(pathToFileURL(path.join(work, `${name}.js`)).href);
-  policy = await load("intake/policy");
-  protocol = await load("intake/process-protocol");
-  proc = await load("intake/process");
+  policy = await import(moduleUrl("policy"));
+  protocol = await import(moduleUrl("process-protocol"));
+  proc = await import(moduleUrl("process"));
   limits = policy.DEFAULT_INTAKE_LIMITS;
 });
-
-after(() => { if (work) rmSync(work, { recursive: true, force: true }); });
 
 const budgets = () => proc.defaultInspectionBudgets(limits);
 
@@ -118,7 +112,37 @@ test("launch plan: caller caps only tighten, and the hard caps hold against a po
   assert.equal(BigInt(proc.planInspectionBudgets(greedy, budgets(), { totalBytes: 16n * TiB }).wallMs), H36);
 });
 
+test("inactivity: its own rate, from proven bytes, under the caller's ceiling and the hard cap", () => {
+  const step = 64n * MiB;
+  for (const bytes of [0n, 1n, step, step + 1n, TiB - 1n, TiB, TiB + 1n, 4n * TiB]) {
+    assert.equal(BigInt(proc.inspectionInactivityMs(limits, budgets(), bytes)), 60_000n + (bytes + step - 1n) / step, `bytes ${bytes}`);
+  }
+  assert.equal(proc.inspectionInactivityMs(limits, { ...budgets(), inactivityMs: 700 }, 4n * TiB), 700);
+  const greedy = { ...limits, inactivity: { baseMs: 1, bytesPerMs: 1n, maxMs: Number(timerMax) } };
+  assert.equal(proc.inspectionInactivityMs(greedy, { ...budgets(), inactivityMs: Number(timerMax) }, 4n * TiB), 3_600_000);
+});
+
+test("progress: four 1 TiB files read by two phases each prove 4 TiB, not 8, and one more byte is refused", () => {
+  const sequence = new protocol.InspectionSequence(limits);
+  const size = Number(TiB);
+  const progress = (path, phase, declaredBytes = size) => ({ type: "progress", path, declaredBytes, bytesRead: declaredBytes, phase });
+  let proven = 0n;
+  for (const path of ["a", "b", "c", "d"]) {
+    for (const event of [
+      progress(path, "header-scan"), progress(path, "hashing"),
+      { type: "file", file: { path, size, sha256: "0".repeat(64), findings: [], incomplete: false } },
+    ]) {
+      const { advanced, bytes } = sequence.accept(protocol.normalizeInspectionEvent(event, limits));
+      assert.equal(advanced, true);
+      proven += BigInt(bytes);
+    }
+  }
+  assert.equal(proven, 4n * TiB);
+  assert.throws(() => sequence.accept(progress("e", "hashing", 1)), protocol.InspectionProtocolError);
+});
+
 test("wire: every policy rejection code is a reject reason on the wire, once, and nothing else is a policy code", () => {
+  assert.deepEqual(protocol.INSPECTION_REJECT_REASONS, policy.INTAKE_ERROR_CODES);
   assert.equal(new Set(policy.INTAKE_ERROR_CODES).size, policy.INTAKE_ERROR_CODES.length);
   for (const code of policy.INTAKE_ERROR_CODES) {
     assert.ok(protocol.isInspectionRejectReason(code), code);
@@ -126,11 +150,13 @@ test("wire: every policy rejection code is a reject reason on the wire, once, an
     assert.equal(protocol.parseInspectionFrame(frame.subarray(4), limits).reason, code);
   }
   assert.equal(protocol.isInspectionRejectReason("intake/not-a-code"), false);
+  assert.equal(protocol.toInspectionRejectReason("inspection/short-read"), "intake/input-changed");
+  assert.equal(protocol.toInspectionRejectReason("ERR_ACCESS_DENIED"), undefined);
 });
 
 test("cross-check against files: the 36-hour constant is the policy's and the process cap's, and no 24-hour cap remains", () => {
-  const policySource = readFileSync(path.join(repo, "src/intake/policy.ts"), "utf8");
-  const processSource = readFileSync(path.join(repo, "src/intake/process.ts"), "utf8");
+  const policySource = source("policy");
+  const processSource = source("process");
   assert.match(policySource, /export const MAX_WALL_CLOCK_MS = 36 \* 60 \* 60 \* 1000;/);
   assert.match(policySource, /maxMs: MAX_WALL_CLOCK_MS\b/);
   assert.match(processSource, /timeMs: MAX_WALL_CLOCK_MS,/);

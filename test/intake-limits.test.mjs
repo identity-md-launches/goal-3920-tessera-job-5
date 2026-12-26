@@ -5,8 +5,9 @@ import {
   createPackageAccounting, evaluateHeapBudgetBytes, evaluateTimeBudgetMs,
 } from "../dist/intake/policy.js";
 import { validateEntryPath } from "../dist/intake/paths.js";
+import { INSPECTION_REASON_CODES } from "../dist/intake/inspection.js";
 import {
-  INSPECTION_REJECT_REASONS, encodeInspectionFrame, isInspectionRejectReason, parseInspectionFrame,
+  INSPECTION_REJECT_REASONS, encodeInspectionFrame, isInspectionRejectReason, parseInspectionFrame, toInspectionRejectReason,
 } from "../dist/intake/process-protocol.js";
 
 const MiB = 1024n ** 2n;
@@ -187,7 +188,22 @@ test("every policy rejection code is a wire reject reason, round-trips, and noth
     const frame = encodeInspectionFrame({ type: "end", outcome: "rejected", reason: code }, defaults);
     assert.deepEqual(parseInspectionFrame(frame.subarray(4), defaults), { type: "end", outcome: "rejected", reason: code });
   }
-  for (const reason of INSPECTION_REJECT_REASONS) assert.match(reason, /^intake\/[a-z0-9-]+$/);
+  assert.deepEqual(INSPECTION_REJECT_REASONS, INTAKE_ERROR_CODES);
+  assert.equal(new Set(INTAKE_ERROR_CODES).size, INTAKE_ERROR_CODES.length);
   assert.equal(isInspectionRejectReason("intake/unknown-code"), false);
   assert.equal(isInspectionRejectReason("ERR_ACCESS_DENIED"), false);
+});
+
+test("internal inspection reasons become policy codes; anything else is not a rejection", () => {
+  for (const reason of INSPECTION_REASON_CODES) assert.ok(isInspectionRejectReason(toInspectionRejectReason(reason)), reason);
+  for (const code of INTAKE_ERROR_CODES) assert.equal(toInspectionRejectReason(code), code);
+  for (const [reason, code] of [
+    ["inspection/short-read", "intake/input-changed"], ["inspection/overlong-read", "intake/input-changed"],
+    ["inspection/source-changed", "intake/input-changed"], ["inspection/unsupported-container", "intake/format-unsupported"],
+    ["inspection/output-too-large", "intake/result-too-large"], ["inspection/reader-failed", "intake/read-failed"],
+    ["inspection/added-later", "intake/read-failed"],
+  ]) assert.equal(toInspectionRejectReason(reason), code);
+  for (const other of ["ERR_ACCESS_DENIED", "secret text", "inspection/", "inspection/secret text", "inspection/a\n", "intake/unknown", "", 1, null, undefined, {}]) {
+    assert.equal(toInspectionRejectReason(other), undefined);
+  }
 });

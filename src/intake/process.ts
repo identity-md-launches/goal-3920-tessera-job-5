@@ -28,7 +28,7 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
-  IntakeError, MAX_WALL_CLOCK_MS, evaluateHeapBudgetBytes, evaluateTimeBudgetMs, type ByteScaledBudget, type IntakeLimits,
+  IntakeError, MAX_WALL_CLOCK_MS, evaluateHeapBudgetBytes, evaluateTimeBudgetMs, type IntakeLimits,
 } from "./policy.js";
 import type {
   InspectionEndEvent, InspectionEvent, InspectionEventSink, InspectionInput, InspectionJob, IsolationBudgets,
@@ -57,12 +57,6 @@ export const PROCESS_HARD_CAPS = Object.freeze({
   maxConcurrency: 16,
   /** Below this a Node child cannot reliably start and parse a header. */
   minHeapBytes: BigInt(64 * MiB),
-  /**
-   * Slowest rate time budgets may assume: 65 536 bytes/ms, about 62.5 MiB/s.
-   * A policy that assumes faster reads is relaxed to this rate, still under its
-   * own `maxMs`. At this rate a 1 TiB file takes about 4.7 hours of streaming.
-   */
-  minBytesPerMs: BigInt(64 * KiB),
   /** From the terminal frame to a clean exit. */
   exitGraceMs: 5_000,
   /** From a kill to the exit being observed. The slot stays taken until it is. */
@@ -284,10 +278,11 @@ const BOOTSTRAP = String.raw`"use strict";
         const result = await runInspection(Object.freeze({ input, limits, emit }));
         if (result.outcome === "observed" && !sameInput()) refuse("intake/input-changed");
         end = result.outcome === "observed" ? { type: "end", outcome: "observed" }
-          : { type: "end", outcome: "rejected", reason: result.reason };
+          : { type: "end", outcome: "rejected", reason: protocol.toInspectionRejectReason(result.reason) };
       } catch (error) {
-        if (!error || !protocol.isInspectionRejectReason(error.code)) die();
-        end = { type: "end", outcome: "rejected", reason: error.code };
+        const reason = protocol.toInspectionRejectReason(error && error.code);
+        if (reason === undefined) die();
+        end = { type: "end", outcome: "rejected", reason };
       }
       open = false;
       await tail;
@@ -332,7 +327,7 @@ class Refusal extends Error {
   }
 }
 
-/** What one inspection's budgets are sized from, at launch. */
+/** What one inspection's launch budgets are, and the bytes they are sized from. */
 export interface InspectionBudgetPlan {
   /** The bytes the budgets are sized for: the declared total, its worst-case expansion, or the package cap. */
   readonly plannedBytes: bigint;
@@ -361,11 +356,25 @@ export function planInspectionBudgets(
       : known.totalBytes;
     plannedBytes = minBigint(expanded, cap);
   }
-  const wallMs = scaledMs(policy.time, plannedBytes, budgets.timeMs, PROCESS_HARD_CAPS.timeMs);
+  const wallMs = inspectionWallMs(policy, budgets, plannedBytes);
   const heap = minBigint(evaluateHeapBudgetBytes(policy.heap, plannedBytes), budgets.heapBytes, PROCESS_HARD_CAPS.heapBytes);
   return Object.freeze({
     plannedBytes, wallMs, heapBytes: heap < PROCESS_HARD_CAPS.minHeapBytes ? PROCESS_HARD_CAPS.minHeapBytes : heap,
   });
+}
+
+/** Wall-clock budget for `bytes` of work: the policy's own, under the caller's ceiling and the hard cap. */
+function inspectionWallMs(policy: IntakeLimits, budgets: IsolationBudgets, bytes: bigint): number {
+  return Math.min(evaluateTimeBudgetMs(policy.time, bytes), budgets.timeMs, PROCESS_HARD_CAPS.timeMs);
+}
+
+/**
+ * Longest gap allowed without progress once `provenBytes` have been read. It
+ * scales at the policy's inactivity rate, never the wall clock's, and from bytes
+ * proven, never planned: a large declared total buys a silent child nothing.
+ */
+export function inspectionInactivityMs(policy: IntakeLimits, budgets: IsolationBudgets, provenBytes: bigint): number {
+  return Math.min(evaluateTimeBudgetMs(policy.inactivity, provenBytes), budgets.inactivityMs, PROCESS_HARD_CAPS.inactivityMs);
 }
 
 interface Plan {
@@ -500,12 +509,6 @@ function minBigint(...values: readonly bigint[]): bigint {
   return values.reduce((a, b) => (b < a ? b : a));
 }
 
-/** Time budget for `bytes` of work, at no more than the assumed minimum throughput and never over any cap. */
-function scaledMs(budget: ByteScaledBudget, bytes: bigint, ceiling: number, hardCap: number): number {
-  const bytesPerMs = minBigint(budget.bytesPerMs, PROCESS_HARD_CAPS.minBytesPerMs);
-  return Math.min(evaluateTimeBudgetMs({ ...budget, bytesPerMs }, bytes), ceiling, hardCap);
-}
-
 type Failure = Exclude<IsolationResult, { outcome: "completed" }>;
 
 function failure(outcome: Failure["outcome"], code: IsolationFailureCode): Failure {
@@ -520,10 +523,10 @@ async function supervise(
   onEvent: InspectionEventSink,
 ): Promise<{ result: IsolationResult; reaped: Promise<void> }> {
   const { limits, budgets, cancellation } = plan;
-  // Sized at launch and never grown: a file's size is known from its grant, a directory's total is not.
-  const { plannedBytes, heapBytes } = planInspectionBudgets(limits, budgets, {
-    totalBytes: plan.knownBytes ?? (plan.kind === "file" ? grant.size : undefined), encoding: plan.encoding,
-  });
+  // A file's size is known from its grant, so an understated total cannot shrink its budgets; a directory's is not.
+  const totalBytes = plan.kind === "file" && (plan.knownBytes === undefined || plan.knownBytes < grant.size)
+    ? grant.size : plan.knownBytes;
+  const { plannedBytes, heapBytes } = planInspectionBudgets(limits, budgets, { totalBytes, encoding: plan.encoding });
   const maxTimeMs = Math.min(limits.time.maxMs, budgets.timeMs, PROCESS_HARD_CAPS.timeMs);
 
   const body = Buffer.from(JSON.stringify({
@@ -585,12 +588,10 @@ async function supervise(
   let delivering = false;
   let draining: number | undefined;
   let truncated = false;
-  const idleMs = (): number =>
-    scaledMs(limits.inactivity, observedBytes, budgets.inactivityMs, PROCESS_HARD_CAPS.inactivityMs);
+  const idleMs = (): number => inspectionInactivityMs(limits, budgets, observedBytes);
   // Planned bytes set the wall clock; bytes actually proven past them can only extend it, and never past the caps.
-  const wallDeadline = (): number => startedAt + scaledMs(
-    limits.time, observedBytes > plannedBytes ? observedBytes : plannedBytes, budgets.timeMs, PROCESS_HARD_CAPS.timeMs,
-  );
+  const wallDeadline = (): number =>
+    startedAt + inspectionWallMs(limits, budgets, observedBytes > plannedBytes ? observedBytes : plannedBytes);
   let idleDeadline = startedAt + idleMs();
   // One timer. Deadlines only move later, except at the drain, which re-arms it.
   const watch = (): void => {

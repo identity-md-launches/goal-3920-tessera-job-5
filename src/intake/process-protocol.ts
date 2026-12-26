@@ -9,8 +9,8 @@
 
 import { createHash } from "node:crypto";
 import {
-  INTAKE_ERROR_CODES, assertValidLimits, createPackageAccounting,
-  type ByteScaledBudget, type IntakeLimits,
+  INTAKE_ERROR_CODES, assertValidLimits, createPackageAccounting, isIntakeErrorCode,
+  type ByteScaledBudget, type IntakeErrorCode, type IntakeLimits,
 } from "./policy.js";
 import { validateEntryPath } from "./paths.js";
 import type { InspectionEvent, InspectionPhase, InspectionProgressEvent, InspectionFileEvent } from "./ports.js";
@@ -27,19 +27,33 @@ export const INSPECTION_WIRE_LIMITS = Object.freeze({
   maxStalledProgress: 1024,
 });
 
-/** Fixed reasons a child may give for rejecting an input: every policy code, plus those only a reader can hit. */
-export const INSPECTION_REJECT_REASONS: readonly string[] = Object.freeze([
-  ...INTAKE_ERROR_CODES,
-  "intake/input-changed",
-  "intake/format-invalid",
-  "intake/format-unsupported",
-  "intake/read-failed",
-  "intake/result-too-large",
-]);
-const REJECT_REASONS: ReadonlySet<string> = new Set(INSPECTION_REJECT_REASONS);
+/** Fixed reasons a child may give for rejecting an input: exactly the policy codes, no more and no fewer. */
+export const INSPECTION_REJECT_REASONS: readonly IntakeErrorCode[] = Object.freeze([...INTAKE_ERROR_CODES]);
 
-export function isInspectionRejectReason(value: unknown): value is string {
-  return typeof value === "string" && REJECT_REASONS.has(value);
+export function isInspectionRejectReason(value: unknown): value is IntakeErrorCode {
+  return isIntakeErrorCode(value);
+}
+
+/** The policy code for each internal `inspection/*` reason that says more than "could not be read". */
+const INTERNAL_REASONS: ReadonlyMap<string, IntakeErrorCode> = new Map([
+  ["inspection/short-read", "intake/input-changed"],
+  ["inspection/overlong-read", "intake/input-changed"],
+  ["inspection/source-changed", "intake/input-changed"],
+  ["inspection/unsupported-container", "intake/format-unsupported"],
+  ["inspection/scanner-failed", "intake/format-invalid"],
+  ["inspection/invalid-member", "intake/format-invalid"],
+  ["inspection/output-too-large", "intake/result-too-large"],
+]);
+
+/**
+ * Child side: the wire reason for a policy code or an internal `inspection/*`
+ * reason. Any other `inspection/*` reason is `intake/read-failed`. Anything
+ * else, such as a system error code, is undefined: that is a crash, not a rejection.
+ */
+export function toInspectionRejectReason(value: unknown): IntakeErrorCode | undefined {
+  if (isInspectionRejectReason(value)) return value;
+  if (typeof value !== "string" || !/^inspection\/[a-z][a-z-]{0,63}$/.test(value)) return undefined;
+  return INTERNAL_REASONS.get(value) ?? "intake/read-failed";
 }
 
 /** A malformed or out-of-sequence message. The message is fixed text and never quotes what was received. */
@@ -228,23 +242,29 @@ export class InspectionFrameDecoder {
  * file's single result, then one terminal event and nothing after it. Package
  * limits are enforced again here, so a child cannot report more than policy
  * allows. Holds one digest per file, never the paths themselves.
+ *
+ * Each byte of a file counts once, however many phases read it: a second pass
+ * is progress, but proves no new bytes. The bytes proven by one inspection
+ * therefore never exceed `maxPackageBytes`.
  */
 export class InspectionSequence {
   readonly #accounting: ReturnType<typeof createPackageAccounting>;
+  readonly #maxPackageBytes: bigint;
   readonly #seen = new Set<string>();
-  #current: { path: string; declaredBytes: number; read: Map<InspectionPhase, number>; credited: number } | null = null;
+  #current: { path: string; declaredBytes: number; read: Map<InspectionPhase, number>; proven: number } | null = null;
   #stalled = 0;
   #ended = false;
 
   constructor(limits: IntakeLimits) {
     this.#accounting = createPackageAccounting(limits);
+    this.#maxPackageBytes = limits.maxPackageBytes;
   }
 
   get ended(): boolean {
     return this.#ended;
   }
 
-  /** Accepts the next event and returns the bytes of new work it proves, plus whether it is progress at all. */
+  /** Accepts the next event and returns the file bytes it proves for the first time, plus whether it is progress at all. */
   accept(event: InspectionEvent): { readonly advanced: boolean; readonly bytes: number } {
     if (this.#ended) fail("event after the terminal event");
     if (event.type === "end") {
@@ -256,24 +276,28 @@ export class InspectionSequence {
     if (event.type === "progress") {
       if (this.#current === null) {
         this.#assertNew(event.path);
-        this.#current = { path: event.path, declaredBytes: event.declaredBytes, read: new Map(), credited: 0 };
+        // Refused before the file is read, not once all of it has been.
+        if (this.#accounting.totalDeclaredBytes + BigInt(event.declaredBytes) > this.#maxPackageBytes) fail("package over limit");
+        this.#current = { path: event.path, declaredBytes: event.declaredBytes, read: new Map(), proven: 0 };
       }
       const current = this.#current;
       if (current.path !== event.path || current.declaredBytes !== event.declaredBytes) fail("progress for another file");
       const previous = current.read.get(event.phase) ?? 0;
       if (event.bytesRead < previous) fail("progress went backwards");
       current.read.set(event.phase, event.bytesRead);
-      const bytes = event.phase === "done" ? 0 : event.bytesRead - previous;
-      current.credited += bytes;
-      this.#stalled = bytes > 0 ? 0 : this.#stalled + 1;
+      const advanced = event.phase !== "done" && event.bytesRead > previous;
+      const bytes = advanced ? Math.max(0, event.bytesRead - current.proven) : 0;
+      current.proven += bytes;
+      this.#stalled = advanced ? 0 : this.#stalled + 1;
       if (this.#stalled > INSPECTION_WIRE_LIMITS.maxStalledProgress) fail("progress without work");
-      return { advanced: bytes > 0, bytes };
+      return { advanced, bytes };
     }
     const { path, size, incomplete } = event.file;
     const current = this.#current;
     if (current !== null) {
       if (current.path !== path) fail("result for another file");
       if (!incomplete && current.declaredBytes !== size) fail("size differs from the declared size");
+      if (size < current.proven) fail("size below the bytes already read");
     }
     this.#seen.add(this.#assertNew(path));
     try {
@@ -283,7 +307,7 @@ export class InspectionSequence {
     }
     this.#current = null;
     this.#stalled = 0;
-    return { advanced: true, bytes: Math.max(0, size - (current?.credited ?? 0)) };
+    return { advanced: true, bytes: size - (current?.proven ?? 0) };
   }
 
   #assertNew(path: string): string {

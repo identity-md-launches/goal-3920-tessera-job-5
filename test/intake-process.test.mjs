@@ -112,6 +112,8 @@ export async function runInspection({ input, limits, emit }) {
     case "flood": for (let i = 0; i < 150; i += 1) await emit(file("f" + i, Array(20).fill(Date.now() + "x".repeat(10000)))); return { outcome: "observed" };
     case "raw": for (const text of JSON.parse(argument)) await emit({ __raw: text }); return { outcome: "observed" };
     case "rejected": return { outcome: "rejected", reason: "intake/link-rejected" };
+    case "internal": if (argument) throw Object.assign(new Error("secret text"), { code: argument });
+      return { outcome: "rejected", reason: "inspection/unsupported-container" };
     case "coded": throw Object.assign(new Error("secret text"), { code: "intake/path-collision" });
     case "badreason": return { outcome: "rejected", reason: "secret text" };
     case "throw": throw new Error("secret text");
@@ -276,6 +278,32 @@ describe("wire protocol", () => {
     assert.throws(() => accept(Array(INSPECTION_WIRE_LIMITS.maxStalledProgress + 1).fill(at(0))), InspectionProtocolError);
   });
 
+  test("counts each byte once across phases, and never proves more than the package cap", () => {
+    const at = (path, bytesRead, phase, declaredBytes = 10) => ({ ...progress, path, declaredBytes, bytesRead, phase });
+    const result = (path, size, extra = {}) => ({ type: "file", file: { ...file.file, path, size, ...extra } });
+    const tight = { ...limits, maxFileBytes: 10n, maxPackageBytes: 20n };
+    const s = new InspectionSequence(tight);
+    const seen = [
+      at("a", 6, "header-scan"), at("a", 4, "hashing"), at("a", 10, "hashing"), at("a", 10, "header-scan"), at("a", 10, "pickle-scan"),
+      result("a", 10), at("b", 3, "hashing"), at("b", 10, "done"), result("b", 10), end,
+    ].map((event) => s.accept(event));
+    assert.deepEqual(seen.map((r) => r.bytes), [6, 0, 4, 0, 0, 0, 3, 0, 7, 0]);
+    // A second pass over known bytes is still activity; "done" alone is not.
+    assert.deepEqual(seen.map((r) => r.advanced), [true, true, true, true, true, true, true, false, true, true]);
+    assert.equal(seen.reduce((sum, r) => sum + r.bytes, 0), Number(tight.maxPackageBytes));
+
+    const over = new InspectionSequence(tight);
+    over.accept(result("a", 10));
+    over.accept(result("b", 1));
+    assert.throws(() => over.accept(at("c", 0, "hashing")), InspectionProtocolError); // before any of it is read
+    const exact = new InspectionSequence(tight);
+    exact.accept(result("a", 10));
+    assert.ok(exact.accept(at("c", 0, "hashing")));
+    const shrunk = new InspectionSequence(tight);
+    shrunk.accept(at("a", 9, "hashing"));
+    assert.throws(() => shrunk.accept(result("a", 8, { incomplete: true })), InspectionProtocolError);
+  });
+
   test("carries bigint limits exactly and refuses anything else", () => {
     const odd = { ...limits, maxFileBytes: 2n ** 43n + 1n, maxPackageBytes: 2n ** 44n };
     const wire = JSON.parse(JSON.stringify(encodeIntakeLimits({ ...odd, extra: "dropped" })));
@@ -415,7 +443,10 @@ describe("isolation", { timeout: 120_000 }, () => {
 
 describe("results", { timeout: 120_000 }, () => {
   test("a rejection is a completed inspection with a fixed reason", async () => {
-    for (const [scenario, reason] of [["rejected", "intake/link-rejected"], ["coded", "intake/path-collision"]]) {
+    for (const [scenario, reason] of [
+      ["rejected", "intake/link-rejected"], ["coded", "intake/path-collision"],
+      ["internal", "intake/format-unsupported"], ["internal|inspection/short-read", "intake/input-changed"],
+    ]) {
       const { result } = await run(input(scenario));
       assert.deepEqual(result, { profile: "process", outcome: "completed", value: { type: "end", outcome: "rejected", reason } });
     }
@@ -503,6 +534,17 @@ describe("budgets", { timeout: 120_000 }, () => {
     assert.deepEqual((await run(capped)).result, failed("budget-exceeded", "time-exceeded"));
   });
 
+  test("a file's budgets follow its real size when the stated total is too low", async () => {
+    const target = path.join(input("unused"), "sparse");
+    const fd = openSync(target, "w");
+    ftruncateSync(fd, 64 * MiB);
+    closeSync(fd);
+    // At 1 ms per KiB the real size plans 65 s and the stated byte 2 ms, too short even to start.
+    const options = { policy: { time: { baseMs: 1, bytesPerMs: 1024n, maxMs: 100_000 } } };
+    const { result } = await run({ ...job(target, options), input: { path: target, kind: "file", totalBytes: 1n } });
+    assert.equal(result.outcome, "completed");
+  });
+
   test("a consumer that never returns is bounded too", async () => {
     const { result } = await run(input("hash"), { budgets: { inactivityMs: 1500 } }, () => new Promise(() => {}));
     assert.deepEqual(result, failed("budget-exceeded", "delivery-timeout"));
@@ -583,6 +625,33 @@ describe("budget plan at launch", () => {
     assert.equal(adapter.planInspectionBudgets(tiny, budgets, { totalBytes: 1n }).heapBytes, adapter.PROCESS_HARD_CAPS.minHeapBytes);
     const capped = { ...budgets, heapBytes: 128n * 1024n * 1024n };
     assert.equal(plan({ totalBytes: 4n * TiB }, capped).heapBytes, 128n * 1024n * 1024n);
+  });
+
+  test("inactivity scales at its own rate from proven bytes, apart from the wall clock", () => {
+    const idle = (bytes, extra = {}) => adapter.inspectionInactivityMs({ ...limits, ...extra.policy }, { ...budgets, ...extra.budgets }, bytes);
+    const step = 64n * 1024n * 1024n;
+    for (const [bytes, ms] of [
+      [0n, 60_000], [1n, 60_001], [step, 60_001], [step + 1n, 60_002], [TiB - 1n, 76_384], [TiB, 76_384], [TiB + 1n, 76_385],
+      [4n * TiB, 125_536],
+    ]) assert.equal(idle(bytes), ms, `${bytes}`);
+    assert.equal(idle(4n * TiB, { policy: { time: { ...limits.time, bytesPerMs: 1n } } }), 125_536);
+    assert.equal(idle(4n * TiB, { budgets: { inactivityMs: 1500 } }), 1500);
+    const greedy = { inactivity: { baseMs: 1, bytesPerMs: 1n, maxMs: 2 ** 31 - 1 } };
+    assert.equal(idle(4n * TiB, { policy: greedy, budgets: { inactivityMs: 2 ** 31 - 1 } }), adapter.PROCESS_HARD_CAPS.inactivityMs);
+  });
+
+  test("a policy that assumes faster storage is used as written, not relaxed", () => {
+    const fast = { ...limits, time: { ...limits.time, bytesPerMs: 1_000_000n } };
+    assert.equal(adapter.planInspectionBudgets(fast, budgets, { totalBytes: TiB }).wallMs, 300_000 + 1_099_512);
+  });
+
+  test("the hard caps hold when the caller asks for more too", () => {
+    const most = { timeMs: Number.MAX_SAFE_INTEGER, inactivityMs: Number.MAX_SAFE_INTEGER, heapBytes: 1n << 60n, maxConcurrency: 999 };
+    const greedy = {
+      ...limits, time: { baseMs: 1, bytesPerMs: 1n, maxMs: 2 ** 31 - 1 }, heap: { baseMs: 1, bytesPerMs: 1n, maxMs: Number.MAX_SAFE_INTEGER },
+    };
+    const { wallMs, heapBytes } = adapter.planInspectionBudgets(greedy, most, {});
+    assert.deepEqual([wallMs, heapBytes], [H36, 4096n * 1024n * 1024n]);
   });
 
   test("caller caps only tighten: a smaller time ceiling wins, and the hard cap holds against a policy that asks for more", () => {
