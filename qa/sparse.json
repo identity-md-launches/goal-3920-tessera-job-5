@@ -1,22 +1,30 @@
 {
   "target": "sparse",
   "batch": "intake-final",
-  "schema": "tessera.qa.sparse.v1",
+  "schema": "tessera.qa.sparse.v2",
   "measuredAt": "2026-12-26",
+  "base": {
+    "commit": "86e7ba12c6bd4057a53b194c7a877e80388a013b",
+    "tree": "87f89ed261525a1aa09eb04481d973a49747c42a",
+    "verification": "codeload archive root names pinned commit; pristine extraction git add + git write-tree matched exact tree before overlay"
+  },
+  "assemblyTrunk": "bca42f95d785fbad4dfb02af1e53b32221ec0b7b",
   "runtime": {
     "node": "v24.21.0",
+    "npm": "11.19.0",
     "platform": "linux-x64"
   },
   "method": {
-    "service": "real createIntakeService + runIntakeSession + memory intake-state backend + createProcessIsolationRunner + inspection child (src transpiled with node:module stripTypeScriptTypes into test/scratch); persistence/jcs, persistence/operations (absent on this trunk) and projection/publication/release are replaced by recorders in test/support/intake-sparse.mjs",
-    "input": "one directory per size holding model.bin: a sparse file with the 16-byte marker TESSERA-SPARSE-1 at offset 0 and at size-16, a hole in between (allocatedBytes shows the on-disk footprint)",
-    "heapCap": "limits.heap = {baseMs: 64 MiB, bytesPerMs: 1, maxMs: 64 MiB}; planInspectionBudgets gives heapBytes = 64 MiB (PROCESS_HARD_CAPS.minHeapBytes) at every size",
-    "childMemory": "test-only wrapper around the real child runInspection samples process.memoryUsage() every 5 ms and on every event inside the child; peaks leave the child as one extra finding of kind qa-sparse-memory on the file event; exists only in the test overlay",
-    "parentMemory": "process.memoryUsage().rss of the test process sampled every 25 ms during service.start, reported separately from child figures",
-    "hashes": "service sha256 compared with (a) a hash constructed from marker+zeros+marker without reading the file and (b) an independent fs.createReadStream SHA-256 over the file",
-    "progress": "service.status polled every 25 ms during the 1 GiB run",
-    "mutations": "real runner wrapped; at the first progress event mid-file the 256 MiB file is overwritten (16 bytes at size-64MiB), replaced (rename of a new file over it) or truncated (to half); disposition must be rejected with intake/input-changed",
-    "extrapolation": "none: only the sizes listed were measured; no TiB figure is a measurement"
+    "service": "Real createIntakeService -> runIntakeSession -> createProcessIsolationRunner -> inspection child. Real authorizer, memory store, identity, projection, publication, release and Job 1 hash modules. No production module stand-ins. Publication attempts failed separately, as recorded below; this is NOT a persisted-disposition proof.",
+    "assembly": "Extract verified base in test/scratch/base; overlay trunk src, schemas, docs, scripts and test (excluding scratch). npm run install:offline uses unchanged bundled dependencies/locks. Node stripTypeScriptTypes transpiles full assembly src to a unique temporary ESM dist; schemas are copied. Only the child module is instrumented. All temporary instrumented code and sparse inputs are removed in after/finally.",
+    "input": "One directory per size, holding model.bin with 16-byte TESSERA-SPARSE-1 markers at both ends and a hole between. allocatedBytes = stat.blocks * 512. Actual sizes 64 MiB, 256 MiB, 1 GiB; no full copy/extraction.",
+    "heapCap": "Policy heap base=max=64 MiB at each size; assert planInspectionBudgets.heapBytes=64 MiB. Read actual child process.execArgv heap flags: --max-old-space-size=40 and --max-semi-space-size=8 (40 MiB old + 24 MiB young). Assert measured heapTotal <=64 MiB. External memory is separately bounded, not covered by V8 heap flags.",
+    "childMemory": "Test-only child.ts wrapper samples process.memoryUsage before every yielded directory stream chunk, every inspection event and every 5 ms. Per-metric sampled maxima, not OS high-water marks. HeapUsed, heapTotal, external, arrayBuffers and RSS recorded separately. Each chunk waits 2 ms to make mid-read status and mutations repeatable across machines. Real input reader, scanner, hash, limits and stability checks unchanged. Peaks sent in an extra file-event finding; parent removes it before forwarding to the real session/publication.",
+    "parentMemory": "Test process RSS sampled every 25 ms around each service.start, plus endpoints. Independent file/constructed hashes run after this sampling window. Parent RSS includes loaded schema validators and may retain buffers between independent hashes; it is neither child heap nor child RSS.",
+    "hashes": "Real Job 1 streaming SHA-256 compared with independent fs.createReadStream SHA-256 (4 MiB chunks) and constructed marker+zeros+marker SHA-256. QA independently reconstructs all measured-size hashes in 1 MiB chunks and checks helper behavior on an unaligned sparse file.",
+    "progress": "Real service.status polled every 25 ms with the same authenticated request descriptor during 1 GiB run. Requires monotonic per-file bytesDone and at least one strictly intermediate status. Pending polls awaited before cleanup.",
+    "mutations": "256 MiB files changed synchronously after first strictly intermediate real child progress event: overwrite 16 bytes at size-64MiB, rename a separately created same-size sparse file over input, or truncate to half. Requires real runner terminal rejection intake/input-changed, not merely an exception. Publication outcome is recorded independently.",
+    "extrapolation": "none: 1 GiB is largest measured file. No TiB measurement, throughput extrapolation or uninstrumented peak-memory claim."
   },
   "heapCapBytes": 67108864,
   "bounds": {
@@ -25,101 +33,203 @@
     "childHeapUsedGrowthMax": 4194304,
     "childExternalGrowthMax": 8388608,
     "parentRssGrowthMax": 134217728,
-    "rationale": "The child reads in maxReadChunkBytes (1 MiB) chunks and awaits each event, so live data is a few chunks plus pipe frames and the module bundle. heapUsed observed ~7 MiB: 24 MiB leaves headroom yet is far below the 64 MiB cap and 1/40 of the 1 GiB input. external/arrayBuffers observed ~25 MiB (read buffers, hash and stream internals): 48 MiB. Flatness: largest-size peak minus smallest-size peak at most 4 MiB heap / 8 MiB external across a 16x size increase. Parent never reads the input: RSS growth during a run at most 128 MiB."
+    "rationale": "1 MiB read chunks and bounded pipe frames keep live buffers independent of file size. HeapUsed ceiling 24 MiB is below the fixed 64 MiB V8 cap and 1/40 of largest input; external ceiling 48 MiB allows runtime buffering independently of heap. Flatness requires max-minus-min over ALL three size peaks <=4 MiB heapUsed and <=8 MiB external across 16x input growth, not merely comparing endpoints. Parent RSS growth <=128 MiB per intake is separate from child metrics. Constants are predeclared in the suite; sampled peaks and input sizes are reported without extrapolation."
   },
   "runs": [
     {
       "bytes": 67108864,
       "allocatedBytes": 8192,
-      "ms": 384,
+      "ms": 460,
       "sha256": "e66b267ed36cda79f6a73806ef5926674ae519a358868fd98d1538645dffa1be",
       "independentStreamSha256": "e66b267ed36cda79f6a73806ef5926674ae519a358868fd98d1538645dffa1be",
       "child": {
-        "heapUsedPeak": 6956608,
-        "heapTotalPeak": 11313152,
+        "heapUsedPeak": 7256048,
+        "heapTotalPeak": 12361728,
         "externalPeak": 25601286,
         "arrayBuffersPeak": 23282735,
-        "rssPeak": 78028800,
-        "samples": 38
+        "rssPeak": 78368768,
+        "samples": 131,
+        "heapFlag": "--max-old-space-size=40",
+        "semiSpaceFlag": "--max-semi-space-size=8"
       },
       "parent": {
-        "rssStart": 104484864,
-        "rssPeak": 106582016,
-        "rssGrowth": 2097152
+        "rssStart": 130949120,
+        "rssPeak": 132784128,
+        "rssGrowth": 1835008
       }
     },
     {
       "bytes": 268435456,
       "allocatedBytes": 8192,
-      "ms": 752,
+      "ms": 1250,
       "sha256": "c218de52f6f41a98c8150185d94b8154c1811bdf1284b83248f607fd981f46db",
       "independentStreamSha256": "c218de52f6f41a98c8150185d94b8154c1811bdf1284b83248f607fd981f46db",
       "child": {
-        "heapUsedPeak": 7167152,
-        "heapTotalPeak": 11575296,
+        "heapUsedPeak": 7061800,
+        "heapTotalPeak": 11313152,
         "externalPeak": 25601286,
         "arrayBuffersPeak": 23282735,
-        "rssPeak": 78065664,
-        "samples": 99
+        "rssPeak": 79265792,
+        "samples": 480,
+        "heapFlag": "--max-old-space-size=40",
+        "semiSpaceFlag": "--max-semi-space-size=8"
       },
       "parent": {
-        "rssStart": 144986112,
-        "rssPeak": 145248256,
-        "rssGrowth": 262144
+        "rssStart": 178659328,
+        "rssPeak": 178659328,
+        "rssGrowth": 0
       }
     },
     {
       "bytes": 1073741824,
       "allocatedBytes": 8192,
-      "ms": 2623,
+      "ms": 4487,
       "sha256": "652a18b483c25eed424b494d25fe5d31cfea7dd1c1eca4e89c3e62fbdaf39424",
       "independentStreamSha256": "652a18b483c25eed424b494d25fe5d31cfea7dd1c1eca4e89c3e62fbdaf39424",
       "child": {
-        "heapUsedPeak": 6823376,
-        "heapTotalPeak": 11313152,
+        "heapUsedPeak": 7058184,
+        "heapTotalPeak": 11575296,
         "externalPeak": 25601286,
-        "arrayBuffersPeak": 23282735,
-        "rssPeak": 78946304,
-        "samples": 378
+        "arrayBuffersPeak": 23283167,
+        "rssPeak": 80154624,
+        "samples": 1877,
+        "heapFlag": "--max-old-space-size=40",
+        "semiSpaceFlag": "--max-semi-space-size=8"
       },
       "parent": {
-        "rssStart": 200228864,
-        "rssPeak": 200228864,
+        "rssStart": 209444864,
+        "rssPeak": 209444864,
         "rssGrowth": 0
       }
     }
   ],
-  "progress": {
-    "polls": 98,
-    "distinctBytesDone": [
-      0,
-      470810624,
-      895483904
-    ],
-    "bytesTotal": 1073741824
-  },
   "mutations": [
     {
       "mutation": "overwrite",
       "bytes": 268435456,
-      "mutatedAtBytesRead": 83886080,
+      "mutatedAtBytesRead": 67108864,
       "outcome": "rejected",
       "reasonCode": "intake/input-changed"
     },
     {
       "mutation": "replacement",
       "bytes": 268435456,
-      "mutatedAtBytesRead": 83886080,
+      "mutatedAtBytesRead": 67108864,
       "outcome": "rejected",
       "reasonCode": "intake/input-changed"
     },
     {
       "mutation": "truncation",
       "bytes": 268435456,
-      "mutatedAtBytesRead": 99614720,
+      "mutatedAtBytesRead": 67108864,
       "outcome": "rejected",
       "reasonCode": "intake/input-changed"
     }
   ],
-  "result": "pass: 4 tests, 0 failures; heap and external peaks flat across 64 MiB, 256 MiB, 1 GiB"
+  "progress": {
+    "polls": 173,
+    "distinctBytesDone": [
+      0,
+      268435456,
+      536870912,
+      805306368
+    ],
+    "bytesTotal": 1073741824
+  },
+  "publication": [
+    {
+      "operationRef": "op-sparse-1",
+      "status": "denied",
+      "code": "denied"
+    },
+    {
+      "operationRef": "op-sparse-2",
+      "status": "denied",
+      "code": "denied"
+    },
+    {
+      "operationRef": "op-sparse-3",
+      "status": "denied",
+      "code": "denied"
+    },
+    {
+      "operationRef": "op-sparse-4",
+      "status": "denied",
+      "code": "denied"
+    },
+    {
+      "operationRef": "op-sparse-5",
+      "status": "denied",
+      "code": "denied"
+    },
+    {
+      "operationRef": "op-sparse-6",
+      "status": "denied",
+      "code": "denied"
+    }
+  ],
+  "integration": {
+    "publicationFailures": 6,
+    "persistedDispositionVerified": false
+  },
+  "checks": {
+    "offlineInstall": {
+      "command": "npm --prefix test/scratch/base run install:offline -- --cache ./test/scratch/npm-cache",
+      "exitCode": 0,
+      "packagesAdded": 25
+    },
+    "integration": {
+      "command": "TESSERA_SPARSE_EVIDENCE=<scratch-output> node --test --test-reporter=tap test/scratch/base/test/intake-sparse.test.mjs",
+      "exitCode": 0,
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0
+    },
+    "qa": {
+      "command": "node --test qa/sparse.mjs",
+      "kind": "offline builtin evidence and fixture cross-check; does not rerun service integration",
+      "exitCode": 0,
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0
+    },
+    "assemblyQa": {
+      "command": "node --test test/scratch/base/qa/sparse.mjs",
+      "exitCode": 0,
+      "passed": 3,
+      "failed": 0,
+      "skipped": 0
+    },
+    "diff": {
+      "command": "git diff --check",
+      "exitCode": 0
+    }
+  },
+  "limitations": [
+    "HIGH: Real service publication returned denied on all six attempts. src/intake/publication.ts:55 defines instant as a boolean predicate, but lines 152-153 and 163-164 pass its boolean result as the authorization timestamp. Persisted dispositions are NOT verified. This unowned production defect must be repaired by qualification/publication owner; no patch or bypass applied here. Integration tests record every publication status and validate actual persisted manifests/dispositions whenever publication succeeds.",
+    "Only memory adapter, directory input and opaque .bin streaming are measured. Archive, tensor/pickle scans, PostgreSQL 16/17/18, strict full check, bundle/freeze and independent non-author review are other targets; none is claimed here.",
+    "Sampling can miss allocations between samples. Heap cap bounds V8, not total RSS/external; fixed asserted external and parent RSS limits cover only this workload. 2 ms chunk pacing changes scheduling/GC timing and measured duration, so results are not a throughput benchmark.",
+    "QA runs without network/dependencies on this delta-only checkout. Full live integration requires the verified full offline assembly and its existing dependencies; sparse helpers fail clearly if base modules are missing. QA validates measured source hashes; it does not independently attest execution."
+  ],
+  "developmentFailures": [
+    "Initial git cat-file base lookup failed because local promisor remote lacked pinned upstream object; verified codeload marker and exact reconstructed tree instead.",
+    "First real-publication integration attempt: 0/4 tests passed; intake-sparse.test.mjs:95 asserted succeeded, got denied. Traced to publication.ts:55/152-153; now reports publication failure independently without mocking it.",
+    "Harness repair: initially read runner disposition instead of value.outcome (test lines 132 and 204); all four assertions failed, corrected to IsolationResult interface.",
+    "Harness repair: actual heap flag was --max-old-space-size=40, not 64 (test line 158). process.ts reserves 24 MiB young generation. Final test asserts both actual launch flags."
+  ],
+  "testSourceSha256": {
+    "test/intake-sparse.test.mjs": "725407df93d2ff5c9d61d68fc2746485e57ba7d1a93f7d88ab0d30f57f9c5176",
+    "test/support/intake-sparse.mjs": "8cc63a4bb38f7e5f746c7a4b9d8236bf162ec2c646b4ab2e789ef3926d6ff438"
+  },
+  "productionSourceSha256": {
+    "src/intake/service.ts": "8fa22c0782baea180136702295c52be4d8818219fef80b790a9cd34771874b54",
+    "src/intake/session.ts": "5fcf63aeb73272fec9650fcc19c0dbb17feb9ee7c634516d87e0b9947ae5e33e",
+    "src/intake/process.ts": "73e15115c362603e4e669054fec6d196e81e23acec889f8b5ab9ffc6463d6356",
+    "src/intake/child.ts": "eaa1f672acd018fc9416826d2a0e998013687e953ca39fecc2bbd47e36674a5e",
+    "src/intake/input.ts": "02ff1f39d124bb60701c5c705f83c3caa7a1791d23db3ef74a849f0782a1f9fe",
+    "src/intake/inspection.ts": "51889c2c6cbbfb76db0daa363a40d73f3339dbf94be5f0be51415fc4e89a0f15",
+    "src/intake/publication.ts": "a17c66787851e0e88d0807d8bd749e85eaa85dcdecdef589eb420ea2b84bd46b",
+    "src/verify/sha256.ts": "caf2349d541360c7593fdcdee479430263cf350730c6f1e3a4932f2f95b8d569"
+  },
+  "result": "PASS streaming: 4 tests, 0 failures, 0 skips. Publication: 6 denied, no persisted-disposition claim."
 }

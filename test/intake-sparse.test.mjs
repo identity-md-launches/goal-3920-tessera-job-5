@@ -2,10 +2,12 @@
 //
 // Drives the real intake service, session, intake-state backend, process
 // runner and inspection child (see test/support/intake-sparse.mjs for the
-// overlay and the five replaced modules) over sparse files of increasing size
+// test-only child instrumentation) over sparse files of increasing size
 // up to 1 GiB, with the child's V8 heap fixed at the 64 MiB hard minimum.
 // Peak child heapUsed and external memory are measured inside the child by
 // test-only instrumentation; parent RSS is sampled separately in this process.
+// Publication outcomes are recorded separately; a streaming pass is not a
+// successful-publication claim (see qa/sparse.json limitations).
 // Everything is created under test/scratch and removed afterwards.
 //
 // Set TESSERA_SPARSE_EVIDENCE=<file> to have the measurements written as JSON.
@@ -14,7 +16,7 @@ import { mkdirSync, openSync, closeSync, renameSync, statSync, truncateSync, wri
 import path from "node:path";
 import { after, before, test } from "node:test";
 import {
-  GiB, MARKER, MiB, buildOverlay, createStore, expectedSparseSha256, probeOf, removeTree, streamSha256, writeSparse,
+  GiB, MARKER, MiB, buildOverlay, expectedSparseSha256, probeOf, removeTree, streamSha256, writeSparse,
 } from "./support/intake-sparse.mjs";
 
 export const SIZES = [64 * MiB, 256 * MiB, 1 * GiB];
@@ -29,10 +31,12 @@ export const BOUNDS = Object.freeze({
   parentRssGrowthMax: 128 * MiB, // parent never reads the input; RSS must not track it
 });
 
-let overlay, service, runner, limits, inputs, projections;
+let overlay, service, runner, limits, inputs, store;
+const observedFiles = [];
 const actor = { id: "worker" };
 const capability = { id: "run", actorId: actor.id, actions: ["intake.run"], recordTypes: "*" };
-const evidence = { runs: [], mutations: [], progress: null };
+const evidence = { runs: [], mutations: [], progress: null, publication: [] };
+let inspected;
 let refs = 0;
 
 before(async () => {
@@ -41,7 +45,8 @@ before(async () => {
   const { createAuthorizer } = await overlay.load("persistence/authz.js");
   const { DEFAULT_INTAKE_LIMITS } = await overlay.load("intake/policy.js");
   const proc = await overlay.load("intake/process.js");
-  const state = await overlay.load("persistence/intake-state.js");
+  const { createMemoryStore } = await overlay.load("persistence/memory-store.js");
+  store = createMemoryStore();
   // Fixed tight heap: base = max = 64 MiB whatever the size.
   limits = Object.freeze({ ...DEFAULT_INTAKE_LIMITS, heap: Object.freeze({ baseMs: HEAP_CAP_BYTES, bytesPerMs: 1n, maxMs: HEAP_CAP_BYTES }) });
   for (const size of SIZES) {
@@ -49,14 +54,16 @@ before(async () => {
     assert.equal(plan.heapBytes, BigInt(HEAP_CAP_BYTES), "the child heap is the same tight cap at every size");
   }
   const real = proc.createProcessIsolationRunner();
-  runner = { hook: null, run: (job, onEvent) => real.run(job, async (event) => {
+  runner = { hook: null, run: async (job, onEvent) => { inspected = await real.run(job, async (event) => {
+    if (event.type === "file") {
+      observedFiles.push(event.file);
+      event = { ...event, file: { ...event.file, findings: event.file.findings.filter(f => f.kind !== "qa-sparse-memory") } };
+    }
     await onEvent(event);
     if (runner.hook) await runner.hook(event, job);
-  }) };
-  globalThis.__sparse = { projections: [] };
-  projections = globalThis.__sparse.projections;
+  }); return inspected; } };
   service = createIntakeService({
-    store: createStore(state), authorizer: createAuthorizer([capability]), clock: () => new Date().toISOString(),
+    store, authorizer: createAuthorizer([capability]), clock: () => new Date().toISOString(),
     scannerVersion: "scanner-sparse-1", owner: "worker-sparse", limits, runner,
   });
   inputs = path.join(overlay.base, "inputs");
@@ -64,33 +71,61 @@ before(async () => {
 });
 
 after(() => {
-  if (process.env.TESSERA_SPARSE_EVIDENCE) writeFileSync(process.env.TESSERA_SPARSE_EVIDENCE, JSON.stringify(evidence, null, 2));
-  if (overlay) removeTree(overlay.base);
+  try {
+    if (process.env.TESSERA_SPARSE_EVIDENCE) writeFileSync(process.env.TESSERA_SPARSE_EVIDENCE, JSON.stringify(evidence, null, 2));
+  } finally { if (overlay) removeTree(overlay.base); }
 });
 
 async function intake(dir, size, poll) {
   const operationRef = `op-sparse-${++refs}`;
-  const before = projections.length;
+  const before = observedFiles.length;
   let rssPeak = process.memoryUsage().rss;
   const rssStart = rssPeak;
   const statuses = [];
-  const timer = setInterval(async () => {
+  const polls = new Set();
+  let pollError;
+  const timer = setInterval(() => {
     rssPeak = Math.max(rssPeak, process.memoryUsage().rss);
     if (!poll) return;
-    const status = await service.status(actor, capability, {
-      operationRef, path: dir, scannerVersion: "scanner-sparse-1", policyDigest: service.__digest ?? poll.digest, totalBytes: BigInt(size),
-    });
-    if (status.status === "active") for (const f of status.files) statuses.push({ ...f });
+    const pending = service.status(actor, capability, {
+      operationRef, path: dir, scannerVersion: "scanner-sparse-1", policyDigest: poll.digest, totalBytes: BigInt(size),
+    }).then(status => {
+      assert.ok(["active", "settled", "unknown"].includes(status.status), JSON.stringify(status));
+      if (status.status === "active") for (const f of status.files) statuses.push({ ...f });
+    }).catch(error => { pollError = error; }).finally(() => polls.delete(pending));
+    polls.add(pending);
   }, 25);
   const started = Date.now();
   let result;
   try {
     result = await service.start(actor, capability, { operationRef, path: dir, kind: "directory", totalBytes: BigInt(size) });
-  } finally { clearInterval(timer); }
+  } finally { clearInterval(timer); await Promise.all(polls); }
+  if (pollError) throw pollError;
   rssPeak = Math.max(rssPeak, process.memoryUsage().rss);
-  assert.equal(result.status, "succeeded", JSON.stringify(result, (_k, v) => (typeof v === "bigint" ? `${v}` : v)));
-  assert.equal(projections.length, before + 1);
-  return { result, projection: projections.at(-1), ms: Date.now() - started, rssStart, rssPeak, statuses };
+  assert.equal(observedFiles.length - before <= 1, true);
+  assert.equal(inspected.profile, "process");
+  assert.equal(inspected.outcome, "completed", JSON.stringify(inspected));
+  // This suite qualifies streaming. Publication is never mocked or silently
+  // treated as successful: record its actual result, and validate persisted
+  // records whenever it succeeds. qa/sparse.json reports the current blocker.
+  evidence.publication.push({ operationRef, status: result.status, code: result.error?.code ?? null });
+  const records = result.status !== "succeeded" ? [] : await store.read(async reader => {
+    const ledger = await reader.operation(operationRef);
+    assert.ok(ledger, "real publication committed an operation");
+    return Promise.all(result.receipt.revisions.map(async ref => {
+      const row = await reader.revision(ref.revisionId);
+      assert.ok(row, "receipt revision persisted");
+      return row.record;
+    }));
+  });
+  const disposition = records.find(r => r.recordType === "intake-disposition");
+  const manifest = records.find(r => r.recordType === "package-manifest");
+  if (result.status === "succeeded") {
+    assert.equal(disposition.profile, "process");
+    assert.equal(manifest.basis, "intake-observed");
+  }
+  assert.equal(await service.cancel(operationRef).then(r => r.status), "not-running");
+  return { result, inspection: inspected, records, disposition, manifest, files: observedFiles.slice(before), ms: Date.now() - started, rssStart, rssPeak, statuses };
 }
 
 test("heap and external memory stay flat as sparse files grow to 1 GiB, and hashes match two independent computations", async () => {
@@ -103,22 +138,30 @@ test("heap and external memory stay flat as sparse files grow to 1 GiB, and hash
     const st = writeSparse(file, size);
     assert.equal(Number(st.size), size);
     const run = await intake(dir, size, size === SIZES.at(-1) ? { digest } : null);
-    assert.equal(run.result.profile, "process");
-    assert.equal(run.projection.outcome, "observed");
-    const [observed] = run.projection.files;
+    assert.equal(run.inspection.value.outcome, "observed");
+    if (run.disposition) assert.equal(run.disposition.status.intakeDisposition, "accepted-for-review");
+    const [observed] = run.files;
     assert.equal(observed.path, "model.bin");
     assert.equal(observed.size, size);
     const expected = expectedSparseSha256(size);
     const streamed = await streamSha256(file);
     assert.equal(streamed, expected, "independent stream hash equals the constructed hash");
     assert.equal(observed.sha256, expected, "service hash equals both independent hashes");
+    if (run.manifest) {
+      const [component] = run.manifest.components;
+      assert.equal(run.manifest.components.length, 1);
+      assert.equal(component.relationship, `byteLength=${size}`);
+      assert.equal(component.fingerprints[0].digest, expected, "persisted manifest hash matches");
+    }
     const probe = probeOf(observed);
-    assert.ok(probe && probe.samples > 0, "child memory was sampled");
+    assert.ok(probe && probe.samples >= size / MiB, "child sampled every input chunk");
+    assert.equal(probe.heapFlag, "--max-old-space-size=40", "actual child launch flag fixes its old-space cap");
+    assert.equal(probe.semiSpaceFlag, "--max-semi-space-size=8", "24 MiB young generation plus 40 MiB old space");
     const allocated = Number(statSync(file, { bigint: true }).blocks) * 512;
     evidence.runs.push({
       bytes: size, allocatedBytes: allocated, ms: run.ms, sha256: observed.sha256, independentStreamSha256: streamed,
       child: { heapUsedPeak: probe.heapUsed, heapTotalPeak: probe.heapTotal, externalPeak: probe.external,
-        arrayBuffersPeak: probe.arrayBuffers, rssPeak: probe.rss, samples: probe.samples },
+        arrayBuffersPeak: probe.arrayBuffers, rssPeak: probe.rss, samples: probe.samples, heapFlag: probe.heapFlag, semiSpaceFlag: probe.semiSpaceFlag },
       parent: { rssStart: run.rssStart, rssPeak: run.rssPeak, rssGrowth: run.rssPeak - run.rssStart },
     });
     assert.ok(probe.heapUsed <= BOUNDS.childHeapUsedMax, `child heapUsed ${probe.heapUsed} at ${size}`);
@@ -134,9 +177,10 @@ test("heap and external memory stay flat as sparse files grow to 1 GiB, and hash
       assert.ok(rows.some((r) => r.bytesDone > 0 && r.bytesDone < size), "progress was observed mid-file");
     }
   }
-  const [first, last] = [evidence.runs[0].child, evidence.runs.at(-1).child];
-  assert.ok(last.heapUsedPeak - first.heapUsedPeak <= BOUNDS.childHeapUsedGrowthMax, "heapUsed is flat");
-  assert.ok(last.externalPeak - first.externalPeak <= BOUNDS.childExternalGrowthMax, "external is flat");
+  for (const [metric, bound] of [["heapUsedPeak", BOUNDS.childHeapUsedGrowthMax], ["externalPeak", BOUNDS.childExternalGrowthMax]]) {
+    const peaks = evidence.runs.map(r => r.child[metric]);
+    assert.ok(Math.max(...peaks) - Math.min(...peaks) <= bound, `${metric} is flat across ALL sizes`);
+  }
 });
 
 const MUTATIONS = {
@@ -169,8 +213,14 @@ for (const [name, mutate] of Object.entries(MUTATIONS)) {
     let run;
     try { run = await intake(dir, size, null); } finally { runner.hook = null; }
     assert.ok(at !== null, "the mutation happened while the file was being read");
-    assert.equal(run.projection.outcome, "rejected");
-    assert.equal(run.projection.reasonCode, "intake/input-changed");
-    evidence.mutations.push({ mutation: name, bytes: size, mutatedAtBytesRead: at, outcome: run.projection.outcome, reasonCode: run.projection.reasonCode });
+    assert.equal(run.inspection.value.outcome, "rejected");
+    assert.equal(run.inspection.value.reason, "intake/input-changed");
+    if (run.disposition) {
+      assert.equal(run.disposition.status.intakeDisposition, "rejected-at-intake");
+      assert.ok(run.records.some(r => r.recordType === "finding" &&
+        r.finding.result.conclusion === "Inspection rejected with code intake/input-changed."));
+    }
+    evidence.mutations.push({ mutation: name, bytes: size, mutatedAtBytesRead: at,
+      outcome: "rejected", reasonCode: "intake/input-changed" });
   });
 }

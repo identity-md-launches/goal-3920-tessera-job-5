@@ -1,24 +1,9 @@
-// Test-only support for test/intake-sparse.test.mjs (Job 5, target "sparse").
-//
-// Node built-ins only. It transpiles src/ with node:module's
-// stripTypeScriptTypes into a throwaway overlay under test/scratch, so the
-// real service, session, identity gate, intake-state backend, process runner
-// and inspection child run exactly as written. Five modules are replaced:
-//
-//   persistence/jcs.js, persistence/operations.js  absent from this trunk
-//                                                   (Job 1-3 base modules);
-//                                                   small faithful stand-ins
-//   intake/projection.js, intake/publication.js,   record what the service
-//   intake/release.js                              would publish; streaming
-//                                                   does not depend on them
-//
-// and the child entry intake/child.js is the real entry with one test-only
-// wrapper: it samples process.memoryUsage() inside the child on a short timer
-// and on every event, and reports the peaks as one extra "probe" finding on
-// each file event. That finding is the only channel out of the locked-down
-// child, and it never exists outside this overlay.
+// Builtin-only test instrumentation. Run on the full pinned-base + trunk assembly.
+// Every production module is real, including projection, publication and memory store.
+// Only the scratch copy of child.ts is instrumented; it samples each read chunk
+// and waits 2 ms per chunk for repeatable mid-read mutation/progress observation.
 import { createHash } from "node:crypto";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createReadStream } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
@@ -31,51 +16,43 @@ export const GiB = 1024 * MiB;
 export const MARKER = Buffer.from("TESSERA-SPARSE-1");
 export const PROBE_KIND = "qa-sparse-memory";
 
-const STUBS = {
-  "persistence/jcs.js": `import { createHash } from "node:crypto";
-export function canonicalize(value) {
-  if (typeof value === "bigint") return JSON.stringify(value.toString(10));
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return "[" + value.map(canonicalize).join(",") + "]";
-  return "{" + Object.keys(value).filter((k) => value[k] !== undefined).sort().map((k) => JSON.stringify(k) + ":" + canonicalize(value[k])).join(",") + "}";
-}
-export const sha256Hex = (text) => createHash("sha256").update(text).digest("hex");
-export const canonicalDigest = (value) => sha256Hex(canonicalize(value));
-`,
-  "persistence/operations.js": `export const verifyOperationReceipt = async (_reader, entry) => entry.receipt;
-export const applyIntakeCreate = async () => { throw new Error("not used by the sparse suite"); };
-`,
-  "intake/projection.js": `export function projectIntake(input) {
-  (globalThis.__sparse ??= { projections: [] }).projections.push(input);
-  return { publicRecords: [{ recordType: "intake-disposition", intakeId: "sparse-" + input.operationRef }], sealed: [], overflow: false };
-}
-`,
-  "intake/publication.js": `export function createIntakePublication() {
-  return { async publish(_actor, _capability, request) {
-    return { status: "succeeded", operationRef: request.operationRef, replayed: false,
-      receipt: { operationRef: request.operationRef, committedAt: "2026-04-01T00:00:00.000Z", revisions: [] } };
-  } };
-}
-`,
-  "intake/release.js": `export function createIntakeRelease() {
-  return { async release() { return { status: "invalid-request", operationRef: null, error: { code: "invalid-request", message: "unused" } }; } };
-}
-`,
-};
-
 /** The instrumented entry: the real child.ts, with its export renamed and wrapped. */
 function instrumentedChild(source) {
-  const real = source.replace(/export const runInspection(\s*:\s*InspectionEntry)?\s*=/, "const realRunInspection$1 =");
+  let real = source.replace(/export const runInspection(\s*:\s*InspectionEntry)?\s*=/, "const realRunInspection$1 =");
   if (real === source) throw new Error("child.ts no longer exports runInspection as expected");
-  return `${real}
+  const wired = real.replace("withInput, readDirectory, readTar", "withInput, readDirectory: measuredDirectory, readTar");
+  if (wired === real) throw new Error("child.ts directory dependency wiring changed");
+  real = wired;
+  return `
+let sampleChunk = () => {};
+async function* measuredDirectory(...args) {
+  for await (const member of readDirectory(...args)) {
+    if (!member.openStream) { yield member; continue; }
+    yield { ...member, openStream: (...openArgs) => {
+      const stream = member.openStream(...openArgs);
+      return { ...stream, async *chunks() {
+        for await (const chunk of stream.chunks()) {
+          sampleChunk();
+          // Timing only: no content, policy, hash or stability check is changed.
+          await new Promise(resolve => setTimeout(resolve, 2));
+          yield chunk;
+        }
+      } };
+    } };
+  }
+}
+${real}
 // ---- test-only instrumentation (qa/sparse) ----
 export const runInspection = async (args) => {
-  const peak = { heapUsed: 0, heapTotal: 0, external: 0, arrayBuffers: 0, rss: 0, samples: 0 };
+  const peak = { heapUsed: 0, heapTotal: 0, external: 0, arrayBuffers: 0, rss: 0, samples: 0,
+    heapFlag: process.execArgv.find(arg => arg.startsWith("--max-old-space-size=")),
+    semiSpaceFlag: process.execArgv.find(arg => arg.startsWith("--max-semi-space-size=")) };
   const sample = () => {
     const m = process.memoryUsage();
     peak.samples++;
     for (const key of ["heapUsed", "heapTotal", "external", "arrayBuffers", "rss"]) if (m[key] > peak[key]) peak[key] = m[key];
   };
+  sampleChunk = sample;
   sample();
   const timer = setInterval(sample, 5);
   try {
@@ -111,11 +88,12 @@ export function buildOverlay() {
         : stripTypeScriptTypes(text, { mode: "transform" }));
     }
   };
-  walk("");
-  for (const [rel, code] of Object.entries(STUBS)) {
-    mkdirSync(path.dirname(path.join(dist, rel)), { recursive: true });
-    writeFileSync(path.join(dist, rel), code);
+  if (!existsSync(path.join(ROOT, "src/persistence/jcs.ts"))) {
+    removeTree(base);
+    throw new Error("Sparse integration requires the full pinned-base + trunk assembly (see qa/sparse.json)");
   }
+  try { walk(""); cpSync(path.join(ROOT, "schemas"), path.join(base, "schemas"), { recursive: true }); }
+  catch (error) { removeTree(base); throw error; }
   writeFileSync(path.join(base, "package.json"), '{"type":"module"}');
   const load = (rel) => import(pathToFileURL(path.join(dist, rel)).href);
   return { base, dist, load };
@@ -145,33 +123,6 @@ export async function streamSha256(file) {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(file, { highWaterMark: 4 * MiB })) hash.update(chunk);
   return hash.digest("hex");
-}
-
-/** A minimal store: the real intake-state backend over an in-memory snapshot plus an operation map. */
-export function createStore(state) {
-  let current = state.emptyMemoryIntakeState();
-  let operations = new Map();
-  const readerOf = (ops) => state.bindIntakeState(
-    { operation: async (ref) => ops.get(ref) ?? null },
-    state.memoryIntakeBackend(() => current),
-  );
-  async function transact(fn) {
-    let staged = null, stagedOps = null, open = true;
-    const read = () => { if (!open) throw new Error("ended"); return staged ?? current; };
-    const write = () => { if (!open) throw new Error("ended"); return staged ??= state.copyMemoryIntakeState(current); };
-    const tx = state.bindIntakeState({
-      operation: async (ref) => (stagedOps ?? operations).get(ref) ?? null,
-      recordOperation(ref, entry) { stagedOps ??= new Map(operations); stagedOps.set(ref, entry); },
-    }, state.memoryIntakeBackend(read, write));
-    try {
-      const value = await fn(tx);
-      await state.intakeCallsSettled(tx);
-      if (staged !== null) current = staged;
-      if (stagedOps !== null) operations = stagedOps;
-      return value;
-    } finally { open = false; }
-  }
-  return { transact, read: async (fn) => fn(readerOf(operations)) };
 }
 
 /** Parses the probe finding of a file, if any. */
