@@ -9,13 +9,23 @@
  * as it has been consumed, so the heap is bounded by one chunk plus the
  * (capped) findings, whatever the file size.
  *
- * Every dependency (input opener, readers, scanner factories) is injected, so
- * this module imports only Node built-ins, the intake policy/path/port types
- * and Job 1's standalone digest primitive. Results are findings and
- * observations, never safety claims.
+ * Every dependency (input opener, readers, scanner factories) is injected.
+ * The real chunk-fed scanner factories are exported as `SCANNER_FACTORIES`
+ * for the assembly to spread into its `InspectionDeps`; apart from them this
+ * module imports only Node built-ins, the intake policy/path/port types and
+ * Job 1's standalone digest primitive. Results are findings and observations,
+ * never safety claims: a file without findings was not declared safe.
+ *
+ * Findings of one file always fit one `file` event (48 KiB by default). When
+ * a scanner reports more than fits, its observations are dropped first, its
+ * own coverage summaries are kept, and one `inspection-findings-omitted`
+ * finding says how many were left out; the file is then `incomplete`.
  */
 
 import { createBoundedHash } from "../verify/sha256.js";
+import { createGgufScanner, GGUF_SCANNER_VERSION } from "./gguf.js";
+import { createPickleScanner, PICKLE_SCANNER_VERSION } from "./pickle.js";
+import { createSafetensorsScanner, SAFETENSORS_SCANNER_VERSION } from "./safetensors.js";
 import { IntakeError, isIntakeErrorCode, type IntakeErrorCode, type IntakeLimits } from "./policy.js";
 import { PathRegistry, validateEntryPath, type ValidatedPath } from "./paths.js";
 import type {
@@ -47,6 +57,23 @@ export const INSPECTION_REASON_CODES = [
 ] as const;
 export type InspectionReasonCode = (typeof INSPECTION_REASON_CODES)[number];
 export type InspectionReason = InspectionReasonCode | IntakeErrorCode;
+
+/**
+ * Version of everything that decides what a file's observations look like:
+ * this loop's classification and bounding plus each scanner. A stored result
+ * may be reused on resume only if this string (and hash and policy) match.
+ */
+export const INSPECTION_SCANNER_VERSION =
+  `inspection/2;${SAFETENSORS_SCANNER_VERSION};${GGUF_SCANNER_VERSION};${PICKLE_SCANNER_VERSION}`;
+
+/** Finding kinds this loop adds itself. Stable; consumers must keep them with `incomplete`. */
+export const INSPECTION_FINDING_KINDS = Object.freeze({
+  tensorHeader: "tensor-header",
+  pickleOpcodes: "pickle-opcodes",
+  pickleTruncated: "pickle-scan-truncated",
+  nestedUnscanned: "nested-container-unscanned",
+  omitted: "inspection-findings-omitted",
+} as const);
 
 export type InspectionPhase = "hashing" | "header-scan" | "pickle-scan" | "done";
 
@@ -83,10 +110,26 @@ export interface InspectionDeps {
   readonly checkSourceStable?: () => Promise<void> | void;
 }
 
+/**
+ * The real scanners, in the shape `InspectionDeps` wants. Each one is fed the
+ * chunks of the shared hash pass, never opens a stream itself, and neither
+ * loads, unpickles nor executes anything.
+ */
+export const SCANNER_FACTORIES: Pick<InspectionDeps, "createSafetensorsScanner" | "createGgufScanner" | "createPickleScanner"> =
+  Object.freeze({ createSafetensorsScanner, createGgufScanner, createPickleScanner });
+
 export interface InspectionOutputLimits {
-  /** Most findings kept per file. Default 64. */
+  /**
+   * Most findings kept per file, summaries included. Default 160: the pickle
+   * scanner's own ceiling of 128 plus this loop's summaries, far below the
+   * wire's 4096.
+   */
   readonly maxFindingsPerFile: number;
-  /** Longest `kind` / `detail` in UTF-16 units. Default 64 / 512. */
+  /**
+   * Longest `kind` / `detail` in UTF-16 units. Default 64 / 8192: a pickle
+   * import detail is JSON of two names of at most 1024 bytes each, so it is
+   * not shortened at the defaults; the wire allows 256 / 16384.
+   */
   readonly maxFindingKindChars: number;
   readonly maxFindingDetailChars: number;
   /** Serialized size cap of one `file` event; below the 64 KiB checkpoint bound. Default 48 KiB. */
@@ -100,9 +143,9 @@ export interface InspectionOutputLimits {
 }
 
 export const DEFAULT_INSPECTION_OUTPUT_LIMITS: InspectionOutputLimits = Object.freeze({
-  maxFindingsPerFile: 64,
+  maxFindingsPerFile: 160,
   maxFindingKindChars: 64,
-  maxFindingDetailChars: 512,
+  maxFindingDetailChars: 8192,
   maxFileEventBytes: 48 * 1024,
   maxRetainedOutputBytes: 64 * 1024 * 1024,
   progressIntervalBytes: 64 * 1024 * 1024,
@@ -122,7 +165,7 @@ export type InspectionSink = (event: InspectionEvent) => Promise<void> | void;
 export type FileClass = "safetensors" | "gguf" | "pickle" | "torch-zip" | "container" | "opaque";
 
 const TORCH_EXTENSIONS = new Set([".pt", ".pth", ".ckpt", ".bin"]);
-const PICKLE_EXTENSIONS = new Set([".pkl", ".pickle", ".joblib", ".dill", ".pt", ".pth", ".ckpt"]);
+const PICKLE_EXTENSIONS = new Set([".pkl", ".pickle", ".p", ".pck", ".sav", ".joblib", ".dill", ".pt", ".pth", ".ckpt"]);
 const CONTAINER_EXTENSIONS = [
   ".tar", ".tgz", ".gz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".zip", ".7z", ".rar", ".whl", ".jar", ".npz", ".lz4", ".z",
 ];
@@ -165,7 +208,17 @@ function looksLikeSafetensors(prefix: Uint8Array, limits: IntakeLimits): boolean
   return length >= 2n && length <= limits.maxParsedHeaderBytes;
 }
 
-/** Choose how to treat a file from its path and first bytes. Exported for tests. */
+/**
+ * Choose how to treat a file from its path and first bytes. Exported for tests.
+ *
+ * Content wins over a misleading name where that widens what is scanned: GGUF
+ * magic under any name is read as GGUF, and a protocol 2..5 pickle prologue
+ * under any name that claims no other format (`model.txt`, `weights.bin`, no
+ * extension) is opcode-scanned. A name that claims safetensors/GGUF is held to
+ * that format, so a pickle renamed `.safetensors` fails that scanner and the
+ * package is rejected. Protocol 0/1 pickles have no magic and are found by
+ * extension only.
+ */
 export function classifyFile(path: string, prefix: Uint8Array, limits: IntakeLimits): FileClass {
   const ext = extensionOf(path);
   if (startsWith(prefix, [0x47, 0x47, 0x55, 0x46]) || ext === ".gguf") return "gguf";
@@ -173,8 +226,8 @@ export function classifyFile(path: string, prefix: Uint8Array, limits: IntakeLim
   if (TORCH_EXTENSIONS.has(ext) && isZipMagic(prefix)) return "torch-zip";
   if (PICKLE_EXTENSIONS.has(ext)) return "pickle";
   if (CONTAINER_EXTENSIONS.includes(ext) || containerMagic(prefix) || isZipMagic(prefix)) return "container";
-  if (ext === ".bin" && isPickleMagic(prefix)) return "pickle";
   if (looksLikeSafetensors(prefix, limits)) return "safetensors";
+  if (isPickleMagic(prefix)) return "pickle";
   return "opaque";
 }
 
@@ -193,43 +246,112 @@ function truncateChars(value: string, max: number): string {
   return `${value.slice(0, Math.max(0, end))}\u2026`;
 }
 
-function sanitizeFindings(
-  raw: readonly IntakeScanFinding[], limits: InspectionOutputLimits,
-): { findings: IntakeScanFinding[]; truncated: boolean } {
+interface SanitizedFindings { readonly findings: IntakeScanFinding[]; shortened: number }
+
+function sanitizeFindings(raw: readonly IntakeScanFinding[], limits: InspectionOutputLimits): SanitizedFindings {
   const findings: IntakeScanFinding[] = [];
-  let truncated = false;
+  let shortened = 0;
   for (const finding of raw) {
-    if (findings.length >= limits.maxFindingsPerFile) { truncated = true; break; }
     if (finding === null || typeof finding !== "object" || typeof finding.kind !== "string" || typeof finding.detail !== "string") {
       throw new IntakeError("intake/limit-invalid", "scanner returned a malformed finding", {});
     }
     const kind = truncateChars(finding.kind.toWellFormed(), limits.maxFindingKindChars);
     const detail = truncateChars(finding.detail.toWellFormed(), limits.maxFindingDetailChars);
-    if (kind !== finding.kind || detail !== finding.detail) truncated = true;
+    if (kind.length === 0) throw new IntakeError("intake/limit-invalid", "scanner returned a finding without a kind", {});
+    if (kind !== finding.kind || detail !== finding.detail) shortened += 1;
     findings.push({ kind, detail });
   }
-  return { findings, truncated };
+  return { findings, shortened };
 }
 
-function mergeResultFindings(result: TensorScanResult | PickleScanResult, klass: FileClass): { raw: IntakeScanFinding[]; incomplete: boolean } {
+const findingCost = (finding: IntakeScanFinding): number => utf8Bytes(JSON.stringify(finding)) + 1;
+
+const omissionFinding = (omitted: number, shortened: number, reported: number): IntakeScanFinding => ({
+  kind: INSPECTION_FINDING_KINDS.omitted,
+  detail: `omitted=${omitted} shortened=${shortened} reported=${reported}; this file's observations are not complete`,
+});
+
+/**
+ * Fit one file's findings into `budgetBytes` (what is left of the event after
+ * path, size and hash) and `maxFindingsPerFile`.
+ *
+ * `summaries` say what a scan did not cover (`pickle-incomplete`, the opcode
+ * and header counts, an unscanned nested container). They are budgeted first
+ * and outlive every observation: observations that do not fit are left out
+ * one by one, in order, and counted. Whenever anything was left out or
+ * shortened, one omission finding is appended and the result is incomplete.
+ * Only if the summaries alone cannot fit are they dropped too, last first (the
+ * scanner's own summary comes first and goes last), then the omission finding;
+ * an empty list with `incomplete` set is the floor.
+ */
+function boundFindings(
+  observations: readonly IntakeScanFinding[],
+  summaries: readonly IntakeScanFinding[],
+  limits: InspectionOutputLimits,
+  budgetBytes: number,
+): { findings: IntakeScanFinding[]; incomplete: boolean } {
+  const obs = sanitizeFindings(observations, limits);
+  const sums = sanitizeFindings(summaries, limits);
+  const total = obs.findings.length + sums.findings.length;
+  const shortened = obs.shortened + sums.shortened;
+  // Reserve the summaries and the widest possible omission finding before any observation is admitted.
+  const reserve = sums.findings.reduce((bytes, finding) => bytes + findingCost(finding), 0) +
+    findingCost(omissionFinding(total, total, total));
+  const maxObservations = Math.max(0, limits.maxFindingsPerFile - sums.findings.length - 1);
+  const kept: IntakeScanFinding[] = [];
+  let used = 0;
+  for (const finding of obs.findings) {
+    const cost = findingCost(finding);
+    if (kept.length >= maxObservations || used + cost > budgetBytes - reserve) continue;
+    kept.push(finding);
+    used += cost;
+  }
+  const keptSummaries = sums.findings.slice();
+  for (;;) {
+    const reported = kept.length + keptSummaries.length;
+    const omitted = total - reported;
+    if (omitted === 0 && shortened === 0) return { findings: [...kept, ...keptSummaries], incomplete: false };
+    const findings = [...kept, ...keptSummaries, omissionFinding(omitted, shortened, reported)];
+    const bytes = findings.reduce((sum, finding) => sum + findingCost(finding), 0);
+    if (bytes <= budgetBytes && findings.length <= limits.maxFindingsPerFile) return { findings, incomplete: true };
+    if (kept.length > 0) kept.pop();
+    else if (keptSummaries.length > 0) keptSummaries.pop();
+    else return { findings: [], incomplete: true };
+  }
+}
+
+interface MergedFindings { observations: IntakeScanFinding[]; summaries: IntakeScanFinding[]; incomplete: boolean }
+
+function mergeResultFindings(result: TensorScanResult | PickleScanResult, klass: FileClass): MergedFindings {
   if (result === null || typeof result !== "object" || !Array.isArray(result.findings)) {
     throw new IntakeError("intake/limit-invalid", "scanner returned a malformed result", {});
   }
-  const raw: IntakeScanFinding[] = [...result.findings];
+  const K = INSPECTION_FINDING_KINDS;
+  const observations: IntakeScanFinding[] = [];
+  const summaries: IntakeScanFinding[] = [];
   let incomplete = false;
   if (klass === "pickle") {
     const pickle = result as PickleScanResult;
-    raw.push({ kind: "pickle-opcodes", detail: `opcodes=${Number(pickle.opcodeCount)} scannedBytes=${String(pickle.scannedBytes)}` });
-    if (pickle.truncated) {
+    if (typeof pickle.truncated !== "boolean") throw new IntakeError("intake/limit-invalid", "scanner returned a malformed result", {});
+    for (const finding of pickle.findings) {
+      // The scanner's own coverage summary must survive any truncation of its observations.
+      (finding !== null && typeof finding === "object" && finding.kind === "pickle-incomplete" ? summaries : observations).push(finding);
+    }
+    summaries.push({ kind: K.pickleOpcodes, detail: `opcodes=${Number(pickle.opcodeCount)} scannedBytes=${String(pickle.scannedBytes)}` });
+    if (pickle.truncated || summaries.length > 1) {
       incomplete = true;
-      raw.push({ kind: "pickle-scan-truncated", detail: "opcode scan stopped at its byte cap; later opcodes were not examined" });
+      summaries.push({
+        kind: K.pickleTruncated,
+        detail: "static opcode coverage is incomplete (limit, malformed or dynamic structure); imports listed are observations, not the full set",
+      });
     }
   } else {
     const tensors = result as TensorScanResult;
+    observations.push(...tensors.findings);
     // Only the count and header size are relayed, never entries or tensor bytes.
-    raw.push({ kind: "tensor-header", detail: `format=${tensors.format} headerBytes=${String(tensors.headerBytes)} tensors=${tensors.entries?.length ?? 0}` });
+    summaries.push({ kind: K.tensorHeader, detail: `format=${tensors.format} headerBytes=${String(tensors.headerBytes)} tensors=${tensors.entries?.length ?? 0}` });
   }
-  return { raw, incomplete };
+  return { observations, summaries, incomplete };
 }
 
 const utf8Bytes = (value: string): number => Buffer.byteLength(value, "utf8");
@@ -262,6 +384,14 @@ function reasonOf(error: unknown, token?: CancellationToken): InspectionReason {
   const code = (error as { code?: unknown } | null)?.code;
   if (isIntakeErrorCode(code)) return code;
   return "inspection/reader-failed";
+}
+
+/** A scanner's own failure: a policy code is kept, cancellation is named, anything else is one fixed code. */
+function scannerFailure(error: unknown, token?: CancellationToken): InspectionFailure {
+  if (error instanceof InspectionFailure) return error;
+  if (token?.isCancelled === true) return new InspectionFailure("inspection/cancelled");
+  const code = (error as { code?: unknown } | null)?.code;
+  return new InspectionFailure(isIntakeErrorCode(code) ? code : "inspection/scanner-failed");
 }
 
 async function* withPrefix(prefix: readonly Uint8Array[], rest: AsyncIterator<Uint8Array>): AsyncGenerator<Uint8Array> {
@@ -391,6 +521,8 @@ async function inspectFile(
   let klass: FileClass = "opaque";
   let phase: InspectionPhase = "hashing";
   let ok = false;
+  // True from the scanner's creation until its one `finish` call.
+  let scannerOpen = false;
   try {
     const iterator = stream.chunks()[Symbol.asyncIterator]();
     // Sniff a tiny prefix to choose a scanner; those chunks are replayed first.
@@ -414,9 +546,14 @@ async function inspectFile(
     }
     klass = classifyFile(outputPath, prefix, limits);
     if (klass === "container") throw new InspectionFailure("inspection/unsupported-container");
-    if (klass === "safetensors") scanner = deps.createSafetensorsScanner(member, limits, token);
-    else if (klass === "gguf") scanner = deps.createGgufScanner(member, limits, token);
-    else if (klass === "pickle") scanner = deps.createPickleScanner(member, limits, token);
+    try {
+      if (klass === "safetensors") scanner = deps.createSafetensorsScanner(member, limits, token);
+      else if (klass === "gguf") scanner = deps.createGgufScanner(member, limits, token);
+      else if (klass === "pickle") scanner = deps.createPickleScanner(member, limits, token);
+    } catch (error) {
+      throw scannerFailure(error, token);
+    }
+    scannerOpen = scanner !== undefined;
     phase = klass === "pickle" ? "pickle-scan" : scanner !== undefined ? "header-scan" : "hashing";
 
     let lastProgressBytes = 0;
@@ -441,8 +578,7 @@ async function inspectFile(
         try {
           scanner.push(chunk);
         } catch (error) {
-          const code = (error as { code?: unknown } | null)?.code;
-          throw new InspectionFailure(isIntakeErrorCode(code) ? code : "inspection/scanner-failed");
+          throw scannerFailure(error, token);
         }
       }
       const read = hash.bytesRead;
@@ -465,51 +601,55 @@ async function inspectFile(
     if (hash.bytesRead < declared) throw new InspectionFailure("inspection/short-read");
     if (hash.bytesRead !== declared) throw new InspectionFailure("inspection/overlong-read");
 
-    let raw: IntakeScanFinding[] = [];
-    let incomplete = false;
+    let merged: MergedFindings = { observations: [], summaries: [], incomplete: false };
     if (scanner !== undefined) {
       let result: TensorScanResult | PickleScanResult;
+      scannerOpen = false;
       try {
         result = scanner.finish();
       } catch (error) {
-        const code = (error as { code?: unknown } | null)?.code;
-        throw new InspectionFailure(isIntakeErrorCode(code) ? code : "inspection/scanner-failed");
+        throw scannerFailure(error, token);
       }
       try {
-        ({ raw, incomplete } = mergeResultFindings(result, klass));
+        merged = mergeResultFindings(result, klass);
       } catch {
         throw new InspectionFailure("inspection/scanner-failed");
       }
     } else if (klass === "torch-zip") {
-      incomplete = true;
-      raw = [{ kind: "nested-container-unscanned", detail: "zip-based checkpoint; its embedded pickle was hashed but not scanned" }];
+      merged.incomplete = true;
+      merged.summaries.push({
+        kind: INSPECTION_FINDING_KINDS.nestedUnscanned,
+        detail: "zip-based checkpoint; its embedded pickle was hashed but not scanned",
+      });
     }
 
-    let sanitized: { findings: IntakeScanFinding[]; truncated: boolean };
-    try {
-      sanitized = sanitizeFindings(raw, out);
-    } catch {
-      throw new InspectionFailure("inspection/scanner-failed");
-    }
-    let { findings } = sanitized;
-    incomplete = incomplete || sanitized.truncated;
     let sha256: string;
     try {
       sha256 = hash.finish();
     } catch {
       throw new InspectionFailure("inspection/hash-failed");
     }
-    let file: InspectionFile = { path: outputPath, size: declared, sha256, findings, incomplete };
-    while (utf8Bytes(JSON.stringify(file)) > out.maxFileEventBytes) {
-      if (findings.length === 0) throw new InspectionFailure("inspection/output-too-large");
-      findings = findings.slice(0, Math.floor(findings.length / 2));
-      file = { path: outputPath, size: declared, sha256, findings, incomplete: true };
+    const bare: InspectionFile = { path: outputPath, size: declared, sha256, findings: [], incomplete: false };
+    // `false` is one byte longer than `true`, so the bare size is an upper bound for either flag.
+    const budget = out.maxFileEventBytes - utf8Bytes(JSON.stringify(bare));
+    if (budget < 0) throw new InspectionFailure("inspection/output-too-large");
+    let bounded: { findings: IntakeScanFinding[]; incomplete: boolean };
+    try {
+      bounded = boundFindings(merged.observations, merged.summaries, out, budget);
+    } catch {
+      throw new InspectionFailure("inspection/scanner-failed");
     }
+    const file: InspectionFile = { ...bare, findings: bounded.findings, incomplete: merged.incomplete || bounded.incomplete };
+    if (utf8Bytes(JSON.stringify(file)) > out.maxFileEventBytes) throw new InspectionFailure("inspection/output-too-large");
     await send({ type: "progress", path: outputPath, declaredBytes: declared, bytesRead: declared, phase: "done" });
     ok = true;
     return file;
   } finally {
     if (!ok) {
+      // Close an abandoned scanner (it drops its header buffer and symbolic state); its result is discarded.
+      if (scannerOpen && scanner !== undefined) {
+        try { scanner.finish(); } catch { /* the rejection already has its reason */ }
+      }
       try { await stream.cancel(); } catch { /* cleanup must not mask the rejection */ }
     }
   }

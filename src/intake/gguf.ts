@@ -16,6 +16,9 @@ import type { ScanTensors } from "./ports.js";
 
 const MAGIC = [0x47, 0x47, 0x55, 0x46]; // "GGUF", little endian only.
 const DEFAULT_ALIGNMENT = 32n;
+/** Bump when what this scanner accepts or reports changes; part of the resume key. */
+export const GGUF_SCANNER_VERSION = "gguf-header/1";
+
 const MAX_ALIGNMENT = 1n << 20n;
 const MAX_NAME_BYTES = 4096n;
 // These caps are independent of byte caps.  At the default 256 MiB base heap,

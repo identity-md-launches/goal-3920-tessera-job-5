@@ -4,7 +4,12 @@ import { createHash } from "node:crypto";
 import { describe, test } from "node:test";
 import { DEFAULT_INTAKE_LIMITS } from "../dist/intake/policy.js";
 import { PathRegistry, validateEntryPath } from "../dist/intake/paths.js";
-import { classifyFile, inspectPackage } from "../dist/intake/inspection.js";
+import {
+  classifyFile, DEFAULT_INSPECTION_OUTPUT_LIMITS, INSPECTION_FINDING_KINDS, INSPECTION_SCANNER_VERSION, inspectPackage, SCANNER_FACTORIES,
+} from "../dist/intake/inspection.js";
+import { createSafetensorsScanner } from "../dist/intake/safetensors.js";
+import { createGgufScanner } from "../dist/intake/gguf.js";
+import { createPickleScanner, PICKLE_SCANNER_VERSION } from "../dist/intake/pickle.js";
 
 const L = DEFAULT_INTAKE_LIMITS;
 const sha = (b) => createHash("sha256").update(b).digest("hex");
@@ -251,18 +256,33 @@ describe("classification and scanners", () => {
     }
   });
 
-  test("findings are bounded to fit a checkpoint", async () => {
-    const many = Array.from({ length: 500 }, (_, i) => ({ kind: "k".repeat(200) + i, detail: "d".repeat(5000) }));
+  test("findings are bounded to fit a checkpoint; summaries outlive observations", async () => {
+    const many = Array.from({ length: 500 }, (_, i) => ({ kind: "k".repeat(200) + i, detail: "d".repeat(20000) }));
     const d = deps([file("a.pkl", Buffer.from("zz"))], {
       createPickleScanner: () => ({ push() {}, finish: () => ({ opcodeCount: 1, scannedBytes: 2n, truncated: false, findings: many }) }),
     });
     const f = files(await run(d))[0];
-    assert.ok(f.findings.length <= 64);
-    assert.ok(f.findings.every((x) => x.kind.length <= 64 && x.detail.length <= 512));
-    assert.ok(Buffer.byteLength(JSON.stringify(f)) < 64 * 1024);
+    const O = DEFAULT_INSPECTION_OUTPUT_LIMITS;
+    assert.ok(f.findings.length <= O.maxFindingsPerFile);
+    assert.ok(f.findings.every((x) => x.kind.length <= O.maxFindingKindChars && x.detail.length <= O.maxFindingDetailChars));
+    assert.ok(Buffer.byteLength(JSON.stringify({ type: "file", file: f })) <= 48 * 1024);
     assert.equal(f.incomplete, true);
-    const tiny = await run(d, { output: { maxFileEventBytes: 300 } });
-    assert.ok(Buffer.byteLength(JSON.stringify(files(tiny)[0])) <= 300);
+    assert.ok(f.findings.some((x) => x.kind === "pickle-opcodes"));
+    const omitted = f.findings.at(-1);
+    assert.equal(omitted.kind, INSPECTION_FINDING_KINDS.omitted);
+    const [, left, shortened, reported] = /^omitted=(\d+) shortened=(\d+) reported=(\d+);/.exec(omitted.detail).map(Number);
+    assert.equal(shortened, 500);
+    assert.equal(reported, f.findings.length - 1);
+    assert.equal(left + reported, 501); // 500 observations + the opcode summary
+    const tiny = files(await run(d, { output: { maxFileEventBytes: 300 } }))[0];
+    assert.ok(Buffer.byteLength(JSON.stringify(tiny)) <= 300);
+    assert.equal(tiny.incomplete, true);
+    const none = await run(d, { output: { maxFileEventBytes: 100 } });
+    assert.equal(end(none).reason, "inspection/output-too-large");
+    // count cap: the observations go first, the summary and the omission note stay
+    const few = files(await run(d, { output: { maxFindingsPerFile: 3, maxFindingDetailChars: 50000, maxFindingKindChars: 300 } }))[0];
+    assert.deepEqual(few.findings.map((x) => x.kind), ["k".repeat(200) + 0, "pickle-opcodes", INSPECTION_FINDING_KINDS.omitted]);
+    assert.match(few.findings[2].detail, /^omitted=499 shortened=0 reported=2;/);
   });
 
   test("total retained output is capped", async () => {
@@ -379,6 +399,301 @@ describe("heap stays flat as size grows (sparse generated stream)", () => {
     }
     const small = await measure(64 << 20);
     const large = await measure(1 << 30);
+    assert.ok(large - small < 32 * 1024 * 1024, `heap grew ${(large - small) / 1048576} MiB`);
+  });
+});
+
+// ---- the real scanner factories behind the same single stream -------------------------------
+
+const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v); return b; };
+const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v)); return b; };
+const gstr = (v) => Buffer.concat([u64(Buffer.byteLength(v)), Buffer.from(v)]);
+function safetensorsBytes(header, payloadBytes) {
+  const h = Buffer.from(typeof header === "string" ? header : JSON.stringify(header));
+  return Buffer.concat([u64(h.length), h, Buffer.alloc(payloadBytes, 5)]);
+}
+const ST_HEADER = { __metadata__: { format: "pt" }, w: { dtype: "F32", shape: [2, 2], data_offsets: [0, 16] }, b: { dtype: "U8", shape: [4], data_offsets: [16, 20] } };
+function ggufBytes(tensorCount = 1) {
+  const header = Buffer.concat([
+    Buffer.from("GGUF"), u32(3), u64(tensorCount), u64(1), gstr("general.alignment"), u32(4), u32(32),
+    gstr("weight"), u32(1), u64(32), u32(0), u64(0),
+  ]);
+  return Buffer.concat([header, Buffer.alloc((32 - (header.length % 32)) % 32), Buffer.alloc(128, 9)]);
+}
+// protocol 2: os.system("whoami") via GLOBAL + REDUCE. Bytes only; nothing here can run it.
+const EVIL = Buffer.concat([Buffer.from([0x80, 2]), Buffer.from("cos\nsystem\nq\0X\x06\0\0\0whoamiq\x01\x85q\x02Rq\x03.", "latin1")]);
+const manyImports = (n) => Buffer.concat([
+  Buffer.from([0x80, 2]), ...Array.from({ length: n }, (_, i) => Buffer.from(`cmodule_${i}\nname_${"x".repeat(40)}_${i}\n0`, "latin1")), Buffer.from("N."),
+]);
+function splitsOf(length, size) {
+  const out = [];
+  for (let left = length; left > 0; left -= size) out.push(Math.min(size, left));
+  return out;
+}
+/** Real factories, each wrapped only to count what the loop does with its scanner. */
+function realDeps(members, over = {}) {
+  const calls = { created: 0, pushes: 0, pushedBytes: 0, finishes: 0, afterFinish: 0 };
+  const spy = (factory) => (...args) => {
+    const scanner = factory(...args);
+    calls.created += 1;
+    let finished = false;
+    return {
+      push(chunk) { if (finished) calls.afterFinish += 1; calls.pushes += 1; calls.pushedBytes += chunk.byteLength; return scanner.push(chunk); },
+      finish() { if (finished) calls.afterFinish += 1; finished = true; calls.finishes += 1; return scanner.finish(); },
+    };
+  };
+  const d = deps(members, {
+    createSafetensorsScanner: spy(SCANNER_FACTORIES.createSafetensorsScanner),
+    createGgufScanner: spy(SCANNER_FACTORIES.createGgufScanner),
+    createPickleScanner: spy(SCANNER_FACTORIES.createPickleScanner),
+    ...over,
+  });
+  d.calls = calls;
+  return d;
+}
+function counted(raw, bytes, opts = {}) {
+  const m = file(raw, bytes, opts);
+  let opens = 0;
+  const open = m.openStream;
+  m.openStream = (...a) => { opens += 1; return open(...a); };
+  Object.defineProperty(m, "opens", { get: () => opens });
+  return m;
+}
+const kindsOf = (f) => f.findings.map((x) => x.kind);
+const eventBytes = (f) => Buffer.byteLength(JSON.stringify({ type: "file", file: f }));
+
+describe("real scanners on the shared hash pass", () => {
+  test("exports: the real factories and a version naming every scanner", () => {
+    assert.equal(SCANNER_FACTORIES.createSafetensorsScanner, createSafetensorsScanner);
+    assert.equal(SCANNER_FACTORIES.createGgufScanner, createGgufScanner);
+    assert.equal(SCANNER_FACTORIES.createPickleScanner, createPickleScanner);
+    assert.ok(Object.isFrozen(SCANNER_FACTORIES));
+    assert.ok(INSPECTION_SCANNER_VERSION.includes(PICKLE_SCANNER_VERSION));
+    assert.match(INSPECTION_SCANNER_VERSION, /^inspection\/\d+;safetensors-header\/\d+;gguf-header\/\d+;pickle-opcodes\/\d+$/);
+  });
+
+  test("any chunk split gives the same hash and the same findings; one open, one finish", async () => {
+    const fixtures = [["m/w.safetensors", safetensorsBytes(ST_HEADER, 20)], ["m/w.gguf", ggufBytes()], ["m/w.pkl", EVIL]];
+    for (const [name, bytes] of fixtures) {
+      let reference;
+      for (const size of [bytes.length, 1, 2, 3, 7, 8, 9, 15, 16, 17, 64]) {
+        const m = counted(name, bytes, { splits: splitsOf(bytes.length, size) });
+        const d = realDeps([dir("m"), m]);
+        const ev = await run(d);
+        assert.deepEqual(end(ev), { type: "end", outcome: "observed" }, `${name} split ${size}`);
+        const f = files(ev)[0];
+        assert.equal(f.sha256, sha(bytes));
+        assert.equal(f.size, bytes.length);
+        assert.equal(m.opens, 1);
+        assert.deepEqual(d.calls, { created: 1, pushes: Math.ceil(bytes.length / size), pushedBytes: bytes.length, finishes: 1, afterFinish: 0 });
+        reference ??= f;
+        assert.deepEqual(f, reference, `${name} split ${size}`);
+      }
+    }
+  });
+
+  test("headers: counts are relayed, never tensor entries, names or payload", async () => {
+    const st = files(await run(realDeps([file("w.safetensors", safetensorsBytes(ST_HEADER, 20))])))[0];
+    assert.deepEqual(kindsOf(st), ["safetensors/header", "safetensors/metadata", "tensor-header"]);
+    assert.match(st.findings[2].detail, /^format=safetensors headerBytes=\d+ tensors=2$/);
+    assert.equal(st.incomplete, false);
+    assert.ok(!JSON.stringify(st).includes("data_offsets") && !JSON.stringify(st).includes("F32"));
+    const g = files(await run(realDeps([file("w.gguf", ggufBytes())])))[0];
+    assert.match(g.findings.at(-1).detail, /^format=gguf headerBytes=\d+ tensors=1$/);
+    assert.ok(!JSON.stringify(g).includes("weight"));
+  });
+
+  test("malicious pickle: imports are observations, the file is incomplete, nothing claims safety", async () => {
+    const before = Object.keys(globalThis).length;
+    const f = files(await run(realDeps([file("evil.pkl", EVIL)])))[0];
+    assert.equal(Object.keys(globalThis).length, before);
+    assert.equal(f.sha256, sha(EVIL));
+    const imports = f.findings.filter((x) => x.kind === "pickle-import").map((x) => JSON.parse(x.detail));
+    assert.deepEqual(imports, [{ opcode: "GLOBAL", module: "os", name: "system" }]);
+    assert.ok(kindsOf(f).includes("pickle-dangerous-opcode"));
+    assert.equal(f.incomplete, true);
+    assert.ok(kindsOf(f).includes("pickle-incomplete") && kindsOf(f).includes("pickle-scan-truncated") && kindsOf(f).includes("pickle-opcodes"));
+    assert.ok(!/\b(safe|clean|benign|trusted|verified|harmless)\b/i.test(JSON.stringify(f)));
+    assert.ok(!JSON.stringify(f).includes("whoami"), "operand data is not relayed");
+    // A pickle with no imports is reported without a verdict either.
+    const plain = files(await run(realDeps([file("n.pkl", Buffer.from([0x80, 2, 0x4e, 0x2e]))])))[0];
+    assert.deepEqual(plain.findings, [{ kind: "pickle-opcodes", detail: "opcodes=3 scannedBytes=4" }]);
+    assert.equal(plain.incomplete, false);
+  });
+
+  test("alias detection: content decides where it widens the scan; a format name is held to its format", async () => {
+    for (const name of ["model.txt", "weights.bin", "LICENSE", "a/b.json", "x.npy"]) {
+      const members = name.includes("/") ? [dir("a"), file(name, EVIL)] : [file(name, EVIL)];
+      const d = realDeps(members);
+      const f = files(await run(d))[0];
+      assert.equal(d.calls.created, 1, name);
+      assert.ok(f.findings.some((x) => x.kind === "pickle-import" && x.detail.includes('"os"')), name);
+      assert.equal(f.incomplete, true);
+    }
+    // GGUF magic under a pickle name is read as GGUF; safetensors layout without its extension is read as safetensors.
+    const g = files(await run(realDeps([file("w.pkl", ggufBytes())])))[0];
+    assert.match(g.findings.at(-1).detail, /^format=gguf/);
+    const s = files(await run(realDeps([file("blob", safetensorsBytes(ST_HEADER, 20))])))[0];
+    assert.match(s.findings.at(-1).detail, /^format=safetensors/);
+    // safetensors bytes under a pickle name are opcode-scanned and come back incomplete, not accepted as scanned.
+    const p = files(await run(realDeps([file("w.pt", safetensorsBytes(ST_HEADER, 20))])))[0];
+    assert.equal(p.incomplete, true);
+    assert.ok(kindsOf(p).includes("pickle-incomplete"));
+    // A pickle renamed to a tensor format fails that format's scanner: the package is rejected, no file event.
+    // (Its first eight bytes read as an absurd header length; its magic is not GGUF.)
+    for (const [name, reason] of [["evil.safetensors", "intake/header-too-large"], ["evil.gguf", "intake/header-too-large"]]) {
+      const m = file(name, EVIL);
+      const ev = await run(realDeps([m]));
+      assert.deepEqual(end(ev), { type: "end", outcome: "rejected", reason }, name);
+      assert.equal(files(ev).length, 0);
+      assert.equal(m.s.cancelled, true);
+    }
+    // protocol 0 has no magic: found by extension only (documented limitation)
+    const proto0 = Buffer.from("cos\nsystem\n(S'id'\ntR.", "latin1");
+    assert.ok(files(await run(realDeps([file("old.pkl", proto0)])))[0].findings.some((x) => x.kind === "pickle-import"));
+    assert.deepEqual(files(await run(realDeps([file("old.dat", proto0)])))[0].findings, []);
+  });
+
+  test("oversized or lying header declarations reject before any allocation", async () => {
+    const huge = Buffer.concat([u64(0), Buffer.from("{}")]);
+    for (const declared of [(1n << 63n), L.maxParsedHeaderBytes + 1n, 0xffff_ffff_ffff_ffffn]) {
+      huge.writeBigUInt64LE(declared, 0);
+      const m = file("w.safetensors", Buffer.from(huge));
+      global.gc?.();
+      const heap = process.memoryUsage();
+      const ev = await run(realDeps([m]));
+      const after = process.memoryUsage();
+      assert.deepEqual(end(ev), { type: "end", outcome: "rejected", reason: "intake/header-too-large" });
+      assert.ok(after.arrayBuffers - heap.arrayBuffers < 1 << 20 && after.heapUsed - heap.heapUsed < 16 << 20);
+      assert.equal(m.s.cancelled, true);
+      assert.equal(files(ev).length, 0);
+    }
+    // the configured cap is inclusive: cap accepted, cap + 1 rejected
+    const header = JSON.stringify({ w: { dtype: "U8", shape: [1], data_offsets: [0, 1] } });
+    const exact = { ...L, maxParsedHeaderBytes: BigInt(header.length) };
+    assert.equal(end(await run(realDeps([file("w.safetensors", safetensorsBytes(header, 1))]), { limits: exact })).outcome, "observed");
+    const padded = header + " ";
+    assert.equal(end(await run(realDeps([file("w.safetensors", safetensorsBytes(padded, 1))]), { limits: exact })).reason, "intake/header-too-large");
+    // a header longer than the file, and offsets outside the payload, are rejected with the fixed scanner code
+    const beyond = Buffer.concat([u64(1000), Buffer.from("{}")]);
+    assert.equal(end(await run(realDeps([file("w.safetensors", beyond)]))).reason, "inspection/scanner-failed");
+    const outside = safetensorsBytes({ w: { dtype: "U8", shape: [8], data_offsets: [0, 8] } }, 4);
+    assert.equal(end(await run(realDeps([file("w.safetensors", outside)]))).reason, "inspection/scanner-failed");
+    assert.equal(end(await run(realDeps([file("e.safetensors", Buffer.alloc(0))]))).reason, "inspection/scanner-failed");
+    // GGUF: absurd tensor/metadata counts and a header past the cap
+    const lying = ggufBytes(); lying.writeBigUInt64LE(0xffff_ffff_ffffn, 8);
+    assert.equal(end(await run(realDeps([file("w.gguf", lying)]))).reason, "intake/header-too-large");
+    const small = { ...L, maxParsedHeaderBytes: 40n };
+    assert.equal(end(await run(realDeps([file("w.gguf", ggufBytes())]), { limits: small })).reason, "intake/header-too-large");
+    const g = ggufBytes();
+    assert.equal(end(await run(realDeps([file("w.gguf", g.subarray(0, g.length - 1))]))).outcome, "rejected");
+  });
+
+  test("truncated findings: one 48 KiB event keeps the incomplete and omission summaries", async () => {
+    const bytes = manyImports(5000);
+    const d = realDeps([file("big.pkl", bytes, { splits: splitsOf(bytes.length, 4093) })]);
+    const f = files(await run(d))[0];
+    assert.equal(f.sha256, sha(bytes), "the hash covers the whole file although the scan stopped early");
+    assert.equal(d.calls.pushedBytes, bytes.length);
+    assert.equal(f.incomplete, true);
+    assert.ok(eventBytes(f) <= 48 * 1024);
+    const imports = f.findings.filter((x) => x.kind === "pickle-import");
+    assert.ok(imports.length > 50 && imports.length < 5000);
+    for (const x of imports) JSON.parse(x.detail); // details stay whole JSON, never cut
+    const summary = JSON.parse(f.findings.find((x) => x.kind === "pickle-incomplete").detail);
+    assert.ok(summary.reasons.includes("finding-limit") && summary.omissions === true);
+    assert.ok(kindsOf(f).includes("pickle-opcodes") && kindsOf(f).includes("pickle-scan-truncated"));
+    // tighter event: observations are left out in favour of the summaries, and the omission is counted
+    for (const maxFileEventBytes of [8192, 2048, 1024, 700]) {
+      const t = files(await run(realDeps([file("big.pkl", bytes)]), { output: { maxFileEventBytes } }))[0];
+      assert.ok(eventBytes(t) <= maxFileEventBytes + 24, String(maxFileEventBytes));
+      assert.ok(Buffer.byteLength(JSON.stringify(t)) <= maxFileEventBytes);
+      assert.equal(t.incomplete, true);
+      assert.ok(kindsOf(t).includes("pickle-incomplete"), String(maxFileEventBytes));
+      const note = t.findings.at(-1);
+      assert.equal(note.kind, INSPECTION_FINDING_KINDS.omitted);
+      const [, omitted, , reported] = /^omitted=(\d+) shortened=(\d+) reported=(\d+);/.exec(note.detail).map(Number);
+      assert.equal(reported, t.findings.length - 1);
+      assert.equal(omitted + reported, f.findings.length);
+    }
+    const capped = files(await run(realDeps([file("big.pkl", bytes)]), { output: { maxFindingsPerFile: 6 } }))[0];
+    assert.deepEqual(kindsOf(capped), [...kindsOf(f).slice(0, 2), "pickle-incomplete", "pickle-opcodes", "pickle-scan-truncated", INSPECTION_FINDING_KINDS.omitted]);
+    assert.deepEqual(capped.findings.slice(0, 2), f.findings.slice(0, 2));
+    // long hostile names are bounded by the scanner and still fit one event
+    const long = Buffer.concat([Buffer.from([0x80, 2]), ...Array.from({ length: 200 }, (_, i) => Buffer.from(`c${"\x01".repeat(1000)}${i}\n${"n".repeat(1000)}\n0`, "latin1")), Buffer.from("N.")]);
+    const l = files(await run(realDeps([file("long.pkl", long)])))[0];
+    assert.ok(eventBytes(l) <= 48 * 1024);
+    assert.equal(l.incomplete, true);
+    assert.ok(kindsOf(l).includes("pickle-incomplete"));
+  });
+
+  test("hash coverage: the digest covers every byte whatever the scan covered", async () => {
+    const tail = Buffer.concat([EVIL, Buffer.alloc(100_000, 0x41)]);
+    const t = files(await run(realDeps([file("tail.pkl", tail, { splits: splitsOf(tail.length, 4096) })])))[0];
+    assert.equal(t.sha256, sha(tail));
+    assert.equal(t.incomplete, true);
+    const cap = { ...L, maxPickleScanBytes: 16n };
+    const blob = Buffer.concat([Buffer.from([0x80, 3, 0x42]), u32(50_000), Buffer.alloc(50_000, 1), Buffer.from(".")]);
+    const d = realDeps([file("blob.pkl", blob, { splits: splitsOf(blob.length, 1000) })]);
+    const c = files(await run(d, { limits: cap }))[0];
+    assert.equal(c.sha256, sha(blob));
+    assert.equal(d.calls.pushedBytes, blob.length);
+    assert.equal(c.incomplete, true);
+    const scanned = Number(/scannedBytes=(\d+)$/.exec(c.findings.find((x) => x.kind === "pickle-opcodes").detail)[1]);
+    assert.ok(scanned <= 16, "the opcode scan stopped at its byte cap");
+    assert.ok(JSON.parse(c.findings.find((x) => x.kind === "pickle-incomplete").detail).reasons.length > 0);
+    // payload after a tensor header is hashed but only counted by the scanner
+    const st = safetensorsBytes({ w: { dtype: "U8", shape: [300000], data_offsets: [0, 300000] } }, 300000);
+    const s = files(await run(realDeps([file("w.safetensors", st, { splits: splitsOf(st.length, 65536) })])))[0];
+    assert.equal(s.sha256, sha(st));
+  });
+
+  test("exact length and closure: a short, long or changed stream rejects and the scanner is closed once", async () => {
+    const st = safetensorsBytes(ST_HEADER, 20);
+    for (const [name, bytes] of [["w.safetensors", st], ["w.gguf", ggufBytes()], ["w.pkl", EVIL]]) {
+      for (const [declared, reason] of [[bytes.length + 1, "inspection/short-read"], [bytes.length - 1, "inspection/overlong-read"]]) {
+        const m = file(name, bytes, { declared, splits: splitsOf(bytes.length, 5) });
+        const d = realDeps([m]);
+        const ev = await run(d);
+        assert.equal(end(ev).outcome, "rejected", `${name} ${reason}`);
+        if (name === "w.pkl") assert.equal(end(ev).reason, reason);
+        assert.equal(files(ev).length, 0);
+        assert.equal(m.s.cancelled, true);
+        assert.equal(d.calls.finishes, 1, `${name} ${reason}: closed exactly once`);
+        assert.equal(d.calls.afterFinish, 0);
+      }
+    }
+    // a failing stream mid-file closes the scanner too
+    const m = file("w.safetensors", st, { streamObj: stream(st, splitsOf(st.length, 4), { before: (at) => { if (at >= 24) throw new Error("io"); } }) });
+    const d = realDeps([m]);
+    assert.equal(end(await run(d)).reason, "inspection/reader-failed");
+    assert.deepEqual([d.calls.finishes, d.calls.afterFinish, m.s.cancelled], [1, 0, true]);
+    // cancellation observed by a scanner is reported as cancellation
+    let cancelled = false;
+    const token = { get isCancelled() { return cancelled; }, throwIfCancelled() { if (cancelled) throw new Error("stop"); } };
+    const c = file("w.pkl", EVIL, { streamObj: stream(EVIL, splitsOf(EVIL.length, 4), { before: (at) => { if (at >= 8) cancelled = true; } }) });
+    assert.equal(end(await run(realDeps([c]), { token })).reason, "inspection/cancelled");
+    // a factory that refuses the member is a scanner failure, not a reader failure
+    const refuse = realDeps([file("w.pkl", EVIL)], { createPickleScanner: () => { throw new TypeError("no"); } });
+    assert.equal(end(await run(refuse)).reason, "inspection/scanner-failed");
+  });
+
+  test("heap stays flat with a real scanner as the payload grows", async () => {
+    async function measure(total) {
+      const header = Buffer.from(JSON.stringify({ w: { dtype: "U8", shape: [total], data_offsets: [0, total] } }));
+      const head = Buffer.concat([u64(header.length), header]);
+      const chunk = Buffer.alloc(1 << 20);
+      const s = { chunks: () => (async function* () { yield head; for (let i = 0; i < total / chunk.length; i += 1) yield chunk; })(), cancel: async () => {} };
+      const m = { path: vp("big.safetensors"), kind: "file", declaredBytes: BigInt(head.length + total), openStream: () => s };
+      global.gc?.();
+      let peak = process.memoryUsage().heapUsed;
+      const ev = [];
+      await inspectPackage(realDeps([m]), { inputPath: "/i", limits: L }, (e) => { ev.push(e); peak = Math.max(peak, process.memoryUsage().heapUsed); });
+      assert.equal(end(ev).outcome, "observed");
+      return peak;
+    }
+    const small = await measure(32 << 20);
+    const large = await measure(512 << 20);
     assert.ok(large - small < 32 * 1024 * 1024, `heap grew ${(large - small) / 1048576} MiB`);
   });
 });

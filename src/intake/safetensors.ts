@@ -20,10 +20,14 @@ import type {
   CancellationToken, ChunkFedScanner, IntakeMember, ScanTensors, TensorHeaderEntry, TensorScanResult,
 } from "./ports.js";
 
+/** Bump when what this scanner accepts or reports changes; part of the resume key. */
+export const SAFETENSORS_SCANNER_VERSION = "safetensors-header/1";
+
 const MAX_HEADER_BYTES = 64n * 1024n * 1024n;
 const MAX_STRING_BYTES = 64 * 1024;
 const MAX_DECODED_UNITS = 4 * 1024 * 1024;
-const MAX_PROPERTIES = 65_536;
+// Equal to the policy's hard maxEntries ceiling; a lower configured maxEntries lowers it further.
+const MAX_PROPERTIES = 10_000;
 const MAX_RANK = 32;
 const MAX_DIMENSIONS = 262_144;
 const U64_MAX = (1n << 64n) - 1n;

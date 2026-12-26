@@ -310,7 +310,7 @@ test("rank, aggregate dimensions and property caps accept their boundaries and r
   assert.equal(feedBounded(file(tensors)).entries.length, 8192);
   tensors.extra = descriptor("U8", [0], [0, 0]);
   assert.throws(() => feedBounded(file(tensors)), code("parser-limit"));
-  const metadata = Object.fromEntries(Array.from({ length: 65_535 }, (_, i) => [`k${i}`, ""]));
+  const metadata = Object.fromEntries(Array.from({ length: 9_999 }, (_, i) => [`k${i}`, ""]));
   assert.deepEqual(feedBounded(file({ __metadata__: metadata })).entries, []);
   metadata.extra = "";
   assert.throws(() => feedBounded(file({ __metadata__: metadata })), code("parser-limit"));
@@ -319,11 +319,18 @@ test("rank, aggregate dimensions and property caps accept their boundaries and r
   assert.throws(() => scan(file({ __metadata__: { x: "" } }), lower), code("parser-limit"));
 });
 
-test("65,536 scalar entries are bounded and accepted; the next tensor is rejected", () => {
-  const tensors = Object.fromEntries(Array.from({ length: 65_536 }, (_, i) => [`t${i}`, descriptor("U8", [], [i, i + 1])]));
-  assert.equal(feedBounded(file(tensors, Buffer.alloc(65_536))).entries.length, 65_536);
-  tensors.extra = descriptor("U8", [0], [65_536, 65_536]);
-  assert.throws(() => feedBounded(file(tensors, Buffer.alloc(65_536))), code("parser-limit"));
+test("10,000 scalar entries (the policy's maxEntries) are bounded and accepted; the next tensor is rejected", () => {
+  assert.equal(DEFAULTS.maxEntries, 10_000);
+  const tensors = Object.fromEntries(Array.from({ length: 10_000 }, (_, i) => [`t${i}`, descriptor("U8", [], [i, i + 1])]));
+  assert.equal(feedBounded(file(tensors, Buffer.alloc(10_000))).entries.length, 10_000);
+  tensors.extra = descriptor("U8", [0], [10_000, 10_000]);
+  assert.throws(() => feedBounded(file(tensors, Buffer.alloc(10_000))), code("parser-limit"));
+  // The property cap follows a lower configured maxEntries and never exceeds the policy ceiling.
+  const lower = { ...DEFAULTS, maxEntries: 100 };
+  const few = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`t${i}`, descriptor("U8", [], [i, i + 1])]));
+  assert.equal(feedBounded(file(few, Buffer.alloc(100)), lower).entries.length, 100);
+  few.extra = descriptor("U8", [0], [100, 100]);
+  assert.throws(() => feedBounded(file(few, Buffer.alloc(100)), lower), code("parser-limit"));
 });
 
 test("encoded string and aggregate decoded text budgets have inclusive boundaries", () => {
