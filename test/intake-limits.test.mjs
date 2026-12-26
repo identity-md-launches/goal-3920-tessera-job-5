@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  DEFAULT_INTAKE_LIMITS as defaults, IntakeError, assertValidLimits,
+  DEFAULT_INTAKE_LIMITS as defaults, INTAKE_ERROR_CODES, IntakeError, MAX_WALL_CLOCK_MS, assertValidLimits,
   createPackageAccounting, evaluateHeapBudgetBytes, evaluateTimeBudgetMs,
 } from "../dist/intake/policy.js";
 import { validateEntryPath } from "../dist/intake/paths.js";
+import {
+  INSPECTION_REJECT_REASONS, encodeInspectionFrame, isInspectionRejectReason, parseInspectionFrame,
+} from "../dist/intake/process-protocol.js";
 
 const MiB = 1024n ** 2n;
+const GiB = MiB * 1024n;
 const TiB = MiB ** 2n;
 const timerMax = 2 ** 31 - 1;
 
@@ -143,4 +147,47 @@ test("timer overrides must be usable as single Node delays", () => {
       rejects(() => evaluateTimeBudgetMs(bad, 0n));
     }
   }
+});
+
+test("1 TiB per file and 4 TiB per package are accepted exactly; one byte more is refused", () => {
+  const one = createPackageAccounting(defaults);
+  one.addEntry({ path: "one", declaredBytes: TiB });
+  assert.equal(one.totalDeclaredBytes, TiB);
+  rejects(() => createPackageAccounting(defaults).addEntry({ path: "big", declaredBytes: TiB + 1n }), "entry-too-large");
+
+  const four = createPackageAccounting(defaults);
+  for (let i = 0; i < 4; i++) four.addEntry({ path: `m${i}`, declaredBytes: TiB });
+  assert.equal(four.totalDeclaredBytes, 4n * TiB);
+  rejects(() => four.addEntry({ path: "extra", declaredBytes: 1n }), "package-too-large");
+  assert.equal(four.entryCount, 4);
+});
+
+test("observed expansion at the default ratio: 4000 GiB from 40 GiB passes; one more byte is refused", () => {
+  const a = createPackageAccounting(defaults);
+  a.addEntry({ path: "z", declaredBytes: 40n * GiB });
+  a.addActualBytes(4000n * GiB);
+  rejects(() => a.addActualBytes(1n), "compression-ratio");
+  assert.equal(a.totalActualBytes, 4000n * GiB);
+});
+
+test("wall clock at the default rate for 1 TiB and 4 TiB, exact and adjacent, under the 36-hour cap", () => {
+  assert.equal(defaults.time.maxMs, MAX_WALL_CLOCK_MS);
+  assert.equal(MAX_WALL_CLOCK_MS, 129_600_000);
+  const ceilDiv = (a, b) => (a + b - 1n) / b;
+  for (const bytes of [TiB - 1n, TiB, TiB + 1n, 4n * TiB - 1n, 4n * TiB]) {
+    assert.equal(evaluateTimeBudgetMs(defaults.time, bytes), Number(300_000n + ceilDiv(bytes, 50_000n)));
+  }
+  assert.equal(evaluateTimeBudgetMs(defaults.time, 4n * TiB), 88_260_931);
+  assert.ok(evaluateTimeBudgetMs(defaults.time, 4n * TiB) > 24 * 60 * 60 * 1000);
+});
+
+test("every policy rejection code is a wire reject reason, round-trips, and nothing else is a code", () => {
+  for (const code of INTAKE_ERROR_CODES) {
+    assert.ok(isInspectionRejectReason(code), code);
+    const frame = encodeInspectionFrame({ type: "end", outcome: "rejected", reason: code }, defaults);
+    assert.deepEqual(parseInspectionFrame(frame.subarray(4), defaults), { type: "end", outcome: "rejected", reason: code });
+  }
+  for (const reason of INSPECTION_REJECT_REASONS) assert.match(reason, /^intake\/[a-z0-9-]+$/);
+  assert.equal(isInspectionRejectReason("intake/unknown-code"), false);
+  assert.equal(isInspectionRejectReason("ERR_ACCESS_DENIED"), false);
 });

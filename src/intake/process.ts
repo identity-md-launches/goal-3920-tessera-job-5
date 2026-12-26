@@ -28,10 +28,10 @@ import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
-  IntakeError, evaluateHeapBudgetBytes, evaluateTimeBudgetMs, type ByteScaledBudget, type IntakeLimits,
+  IntakeError, MAX_WALL_CLOCK_MS, evaluateHeapBudgetBytes, evaluateTimeBudgetMs, type ByteScaledBudget, type IntakeLimits,
 } from "./policy.js";
 import type {
-  InspectionEndEvent, InspectionEvent, InspectionEventSink, InspectionJob, IsolationBudgets,
+  InspectionEndEvent, InspectionEvent, InspectionEventSink, InspectionInput, InspectionJob, IsolationBudgets,
   IsolationFailureCode, IsolationResult, IsolationRunner,
 } from "./ports.js";
 import {
@@ -44,8 +44,11 @@ const MiB = 1024 * KiB;
 
 /** Ceilings no policy or budget can raise, and the fixed allowances around a run. */
 export const PROCESS_HARD_CAPS = Object.freeze({
-  /** Wall clock for one inspection. */
-  timeMs: 24 * 60 * 60 * 1000,
+  /**
+   * Wall clock for one inspection: the policy's 36-hour cap, the most any
+   * policy can ask for. A 4 TiB package at the default rate needs 24.5 hours.
+   */
+  timeMs: MAX_WALL_CLOCK_MS,
   /** Longest gap between two events that prove work was done. */
   inactivityMs: 60 * 60 * 1000,
   /** V8 heap of one child. */
@@ -55,9 +58,9 @@ export const PROCESS_HARD_CAPS = Object.freeze({
   /** Below this a Node child cannot reliably start and parse a header. */
   minHeapBytes: BigInt(64 * MiB),
   /**
-   * Slowest sustained rate time budgets allow for (64 MiB/s). A policy that
-   * assumes faster reads is relaxed to this rate, still under its own `maxMs`:
-   * a 1 TiB file then has about 4.7 hours.
+   * Slowest rate time budgets may assume: 65 536 bytes/ms, about 62.5 MiB/s.
+   * A policy that assumes faster reads is relaxed to this rate, still under its
+   * own `maxMs`. At this rate a 1 TiB file takes about 4.7 hours of streaming.
    */
   minBytesPerMs: BigInt(64 * KiB),
   /** From the terminal frame to a clean exit. */
@@ -329,12 +332,49 @@ class Refusal extends Error {
   }
 }
 
+/** What one inspection's budgets are sized from, at launch. */
+export interface InspectionBudgetPlan {
+  /** The bytes the budgets are sized for: the declared total, its worst-case expansion, or the package cap. */
+  readonly plannedBytes: bigint;
+  /** Wall-clock budget from launch, in ms. Grows only if more bytes are proven than planned. */
+  readonly wallMs: number;
+  /** V8 heap limit of the child, fixed at launch. Never below `PROCESS_HARD_CAPS.minHeapBytes`. */
+  readonly heapBytes: bigint;
+}
+
+/**
+ * Sizes the budgets of one inspection at launch, as a pure function. A known
+ * total scales them; a compressed input is sized for its worst expansion
+ * (`maxCompressionRatio` times its size); an unknown total is sized for the
+ * package cap. Caller budgets and hard caps only ever tighten the result.
+ */
+export function planInspectionBudgets(
+  policy: IntakeLimits,
+  budgets: IsolationBudgets,
+  known: Pick<InspectionInput, "totalBytes" | "encoding">,
+): InspectionBudgetPlan {
+  const cap = policy.maxPackageBytes;
+  let plannedBytes = cap;
+  if (known.totalBytes !== undefined) {
+    const expanded = known.encoding === "compressed"
+      ? known.totalBytes * BigInt(policy.maxCompressionRatio)
+      : known.totalBytes;
+    plannedBytes = minBigint(expanded, cap);
+  }
+  const wallMs = scaledMs(policy.time, plannedBytes, budgets.timeMs, PROCESS_HARD_CAPS.timeMs);
+  const heap = minBigint(evaluateHeapBudgetBytes(policy.heap, plannedBytes), budgets.heapBytes, PROCESS_HARD_CAPS.heapBytes);
+  return Object.freeze({
+    plannedBytes, wallMs, heapBytes: heap < PROCESS_HARD_CAPS.minHeapBytes ? PROCESS_HARD_CAPS.minHeapBytes : heap,
+  });
+}
+
 interface Plan {
   readonly path: string;
   readonly kind: "directory" | "file";
   readonly limits: IntakeLimits;
   readonly wireLimits: ReturnType<typeof encodeIntakeLimits>;
   readonly knownBytes: bigint | undefined;
+  readonly encoding: "stored" | "compressed";
   readonly budgets: IsolationBudgets;
   readonly cancellation: AbortSignal | undefined;
 }
@@ -342,7 +382,7 @@ interface Plan {
 /** Copies and validates the job once, so later changes to the caller's object have no effect. */
 function planJob(job: InspectionJob): Plan {
   try {
-    const { path: inputPath, kind, totalBytes } = job.input;
+    const { path: inputPath, kind, totalBytes, encoding = "stored" } = job.input;
     const { timeMs, inactivityMs, heapBytes, maxConcurrency } = job.budgets;
     const cancellation = job.cancellation;
     const wireLimits = encodeIntakeLimits(job.policy);
@@ -350,6 +390,7 @@ function planJob(job: InspectionJob): Plan {
     if (
       typeof inputPath !== "string" || (kind !== "directory" && kind !== "file")
       || (totalBytes !== undefined && (typeof totalBytes !== "bigint" || totalBytes < 0n))
+      || (encoding !== "stored" && encoding !== "compressed")
       || !positive(timeMs) || !positive(inactivityMs) || !positive(maxConcurrency)
       || typeof heapBytes !== "bigint" || heapBytes < PROCESS_HARD_CAPS.minHeapBytes
       || (cancellation !== undefined && !(cancellation instanceof AbortSignal))
@@ -357,7 +398,7 @@ function planJob(job: InspectionJob): Plan {
       throw new Refusal("job-invalid");
     }
     return {
-      path: inputPath, kind, wireLimits, limits: decodeIntakeLimits(wireLimits), knownBytes: totalBytes,
+      path: inputPath, kind, wireLimits, limits: decodeIntakeLimits(wireLimits), knownBytes: totalBytes, encoding,
       budgets: { timeMs, inactivityMs, heapBytes, maxConcurrency }, cancellation,
     };
   } catch {
@@ -479,14 +520,10 @@ async function supervise(
   onEvent: InspectionEventSink,
 ): Promise<{ result: IsolationResult; reaped: Promise<void> }> {
   const { limits, budgets, cancellation } = plan;
-  const knownBytes = minBigint(
-    plan.knownBytes ?? (plan.kind === "file" ? grant.size : 0n), limits.maxPackageBytes,
-  );
-  // The heap is fixed at launch, so an unknown total is assumed to be the largest allowed.
-  const heapFor = plan.knownBytes === undefined && plan.kind === "directory" ? limits.maxPackageBytes : knownBytes;
-  const heapBytes = minBigint(
-    evaluateHeapBudgetBytes(limits.heap, heapFor), budgets.heapBytes, PROCESS_HARD_CAPS.heapBytes,
-  );
+  // Sized at launch and never grown: a file's size is known from its grant, a directory's total is not.
+  const { plannedBytes, heapBytes } = planInspectionBudgets(limits, budgets, {
+    totalBytes: plan.knownBytes ?? (plan.kind === "file" ? grant.size : undefined), encoding: plan.encoding,
+  });
   const maxTimeMs = Math.min(limits.time.maxMs, budgets.timeMs, PROCESS_HARD_CAPS.timeMs);
 
   const body = Buffer.from(JSON.stringify({
@@ -550,8 +587,9 @@ async function supervise(
   let truncated = false;
   const idleMs = (): number =>
     scaledMs(limits.inactivity, observedBytes, budgets.inactivityMs, PROCESS_HARD_CAPS.inactivityMs);
+  // Planned bytes set the wall clock; bytes actually proven past them can only extend it, and never past the caps.
   const wallDeadline = (): number => startedAt + scaledMs(
-    limits.time, observedBytes > knownBytes ? observedBytes : knownBytes, budgets.timeMs, PROCESS_HARD_CAPS.timeMs,
+    limits.time, observedBytes > plannedBytes ? observedBytes : plannedBytes, budgets.timeMs, PROCESS_HARD_CAPS.timeMs,
   );
   let idleDeadline = startedAt + idleMs();
   // One timer. Deadlines only move later, except at the drain, which re-arms it.

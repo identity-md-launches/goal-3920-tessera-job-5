@@ -488,15 +488,19 @@ describe("budgets", { timeout: 120_000 }, () => {
     assert.equal((await run(input("slow"), { budgets: { inactivityMs: 1500 } })).result.outcome, "completed");
   });
 
-  test("with an unknown total, time grows with the bytes observed, up to the cap", async () => {
+  test("the wall clock is sized at launch: an unknown total gets the package cap, a known total its own size", async () => {
     const time = { baseMs: 1000, bytesPerMs: 1n, maxMs: 20_000 };
+    // Unknown total: planned for 4 TiB, so the 20 s ceiling applies and the 3 s run completes.
     assert.equal((await run(input("slow"), { policy: { time } })).result.outcome, "completed");
-    for (const capped of [{ ...time, maxMs: 1500 }, { ...time, bytesPerMs: 1000n }]) {
-      assert.deepEqual((await run(input("slow"), { policy: { time: capped } })).result, failed("budget-exceeded", "time-exceeded"));
-    }
-    const known = { ...job(input("slow"), { policy: { time: { ...time, bytesPerMs: 100n } } }) };
+    // The same run under a 1.5 s ceiling is stopped, although it keeps making progress.
+    assert.deepEqual((await run(input("slow"), { policy: { time: { ...time, maxMs: 1500 } } })).result, failed("budget-exceeded", "time-exceeded"));
+    // Known total of 1 MB at 100 bytes/ms plans 11 s, so the 3 s run completes.
+    const known = job(input("slow"), { policy: { time: { ...time, bytesPerMs: 100n } } });
     known.input = { ...known.input, totalBytes: 1_000_000n };
     assert.equal((await run(known)).result.outcome, "completed");
+    // A caller ceiling tighter than the plan still applies.
+    const capped = { ...known, budgets: { ...known.budgets, timeMs: 1500 } };
+    assert.deepEqual((await run(capped)).result, failed("budget-exceeded", "time-exceeded"));
   });
 
   test("a consumer that never returns is bounded too", async () => {
@@ -527,6 +531,64 @@ describe("budgets", { timeout: 120_000 }, () => {
     assert.deepEqual(adapter.defaultInspectionBudgets(limits), {
       timeMs: limits.time.maxMs, inactivityMs: limits.inactivity.maxMs, heapBytes: BigInt(limits.heap.maxMs), maxConcurrency: 4,
     });
+  });
+});
+
+describe("budget plan at launch", () => {
+  const TiB = 1024n ** 4n;
+  const H36 = 36 * 60 * 60 * 1000;
+  // `adapter` loads in a before hook, so nothing here may read it while the suite is defined.
+  let budgets;
+  before(() => { budgets = adapter.defaultInspectionBudgets(limits); });
+  const plan = (known, extra) => adapter.planInspectionBudgets(limits, extra ?? budgets, known);
+  // ceil(bytes / 50 000) + 300 000 ms, in exact integers.
+  const wallFor = (bytes) => Number(300_000n + (bytes + 49_999n) / 50_000n);
+
+  test("hard caps: the wall clock is the policy's 36-hour cap, and the policy default is that cap", () => {
+    assert.equal(adapter.PROCESS_HARD_CAPS.timeMs, H36);
+    assert.equal(limits.time.maxMs, H36);
+  });
+
+  test("a 4 TiB package needs 88 260 931 ms: over 24 h, under 36 h", () => {
+    const wall = plan({ totalBytes: 4n * TiB }).wallMs;
+    assert.equal(wall, 88_260_931);
+    assert.equal(wall, wallFor(4n * TiB));
+    assert.ok(wall > 24 * 60 * 60 * 1000 && wall < H36);
+  });
+
+  test("1 TiB per file and 4 TiB per package at, and one byte either side of, the bound", () => {
+    for (const bytes of [TiB - 1n, TiB, TiB + 1n, 4n * TiB - 1n, 4n * TiB, 4n * TiB + 1n]) {
+      assert.equal(plan({ totalBytes: bytes }).wallMs, wallFor(bytes > 4n * TiB ? 4n * TiB : bytes));
+    }
+    assert.equal(plan({ totalBytes: 1n * TiB }).wallMs, 22_290_233);
+  });
+
+  test("an unknown total is planned for the package cap", () => {
+    assert.equal(plan({}).plannedBytes, 4n * TiB);
+    assert.equal(plan({}).wallMs, 88_260_931);
+  });
+
+  test("a compressed input is planned for its worst expansion, up to the package cap", () => {
+    const gib = 1024n ** 3n;
+    assert.equal(plan({ totalBytes: gib, encoding: "compressed" }).plannedBytes, 100n * gib);
+    assert.equal(plan({ totalBytes: gib, encoding: "compressed" }).wallMs, wallFor(100n * gib));
+    assert.equal(plan({ totalBytes: 1n * TiB, encoding: "compressed" }).plannedBytes, 4n * TiB);
+    assert.equal(plan({ totalBytes: 1n * TiB, encoding: "stored" }).plannedBytes, TiB);
+  });
+
+  test("heap is fixed at launch: 2 GiB at most, 64 MiB at least, and never above the caller's cap", () => {
+    assert.equal(plan({ totalBytes: 4n * TiB }).heapBytes, 2048n * 1024n * 1024n);
+    assert.equal(plan({ totalBytes: 1n }).heapBytes, 256n * 1024n * 1024n + 1n);
+    const tiny = { ...limits, heap: { baseMs: 1, bytesPerMs: 256n, maxMs: 1 } };
+    assert.equal(adapter.planInspectionBudgets(tiny, budgets, { totalBytes: 1n }).heapBytes, adapter.PROCESS_HARD_CAPS.minHeapBytes);
+    const capped = { ...budgets, heapBytes: 128n * 1024n * 1024n };
+    assert.equal(plan({ totalBytes: 4n * TiB }, capped).heapBytes, 128n * 1024n * 1024n);
+  });
+
+  test("caller caps only tighten: a smaller time ceiling wins, and the hard cap holds against a policy that asks for more", () => {
+    assert.equal(plan({ totalBytes: 4n * TiB }, { ...budgets, timeMs: 1500 }).wallMs, 1500);
+    const greedy = { ...limits, time: { baseMs: 1, bytesPerMs: 1n, maxMs: 2 ** 31 - 1 } };
+    assert.equal(adapter.planInspectionBudgets(greedy, budgets, { totalBytes: 16n * TiB }).wallMs, H36);
   });
 });
 

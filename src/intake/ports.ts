@@ -197,8 +197,18 @@ export interface InspectionInput {
   /** Absolute, already-resolved path: no links, `.`/`..` segments or wildcards. */
   readonly path: string;
   readonly kind: "directory" | "file";
-  /** Total bytes when known. Budgets scale from it at once; otherwise they scale with the bytes actually observed. */
+  /**
+   * Total bytes when known. Budgets scale from it at launch. Without it, a
+   * directory's budgets are sized for the package cap, since its total is not known.
+   */
   readonly totalBytes?: bigint;
+  /**
+   * `"compressed"` when the input is a compressed stream or archive, whose
+   * expanded size can reach `maxCompressionRatio` times its size. Budgets then
+   * assume that worst case. The parent never opens the input to find out, so the
+   * caller states it. Defaults to `"stored"`.
+   */
+  readonly encoding?: "stored" | "compressed";
 }
 
 /** Ceilings for one inspection. They only ever tighten what the policy and the profile's own hard caps allow. */

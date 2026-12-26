@@ -15,6 +15,13 @@ const TiB = GiB * 1024n;
 /** Largest value a byte counter or limit may hold. Keeps accounting overflow-safe on 64-bit bigint math. */
 export const MAX_ACCOUNTABLE_BYTES = 16n * TiB;
 
+/**
+ * The largest wall-clock budget any policy may use for one inspection, and the
+ * wall-clock hard cap of the process profile. Above a day, so that the default
+ * 4 TiB package fits (see `DEFAULT_INTAKE_LIMITS.time`).
+ */
+export const MAX_WALL_CLOCK_MS = 36 * 60 * 60 * 1000;
+
 /** Stable, machine-readable intake rejection codes. Never renumber or reuse; add new codes instead. */
 export const INTAKE_ERROR_CODES = [
   "intake/path-absolute",
@@ -186,9 +193,14 @@ export function assertValidLimits(limits: IntakeLimits): void {
  * Count directories against the progress capacity too, conservatively bounding
  * traversal. Reserve a tighter count for cheap-to-create tiny files. Neither
  * count guarantees a fit in Job 3's 256 KiB manifest; projection checks encoding.
- * Allow five minutes for startup and per-entry work plus streaming at 50 MB/s
- * end to end (including hashing and decoding). 4 TiB takes about 24.5 hours
- * on this allowance, below the 36-hour cap. Idle and heap saturate independently.
+ * Wall clock: five minutes for startup and per-entry work, plus streaming at
+ * 50 000 bytes/ms (50 MB/s) end to end, including hashing and decoding. A 1 TiB
+ * file then needs 22 290 233 ms (about 6.2 hours) and a 4 TiB package needs
+ * 88 260 931 ms (about 24.5 hours). That is above a 24-hour day, so the cap is
+ * 36 hours (`MAX_WALL_CLOCK_MS`): 4 TiB fits with room for slower storage.
+ * Inactivity is separate: one minute with no forward progress, plus one
+ * millisecond per 64 MiB proven, capped at 15 minutes.
+ * Heap is sized at launch from the planned bytes; it saturates at 2 GiB.
  * Chunk and worker overrides allow tuning while bounding a single read to
  * 1/16 of the default base heap and fan-out to four times the default.
  */
@@ -205,7 +217,7 @@ export const DEFAULT_INTAKE_LIMITS: IntakeLimits = Object.freeze({
   maxNestingDepth: 16,
   maxPathBytes: 4096,
   maxReadChunkBytes: 1_048_576,
-  time: Object.freeze({ baseMs: 300_000, bytesPerMs: 50_000n, maxMs: 36 * 60 * 60 * 1000 }),
+  time: Object.freeze({ baseMs: 300_000, bytesPerMs: 50_000n, maxMs: MAX_WALL_CLOCK_MS }),
   inactivity: Object.freeze({ baseMs: 60_000, bytesPerMs: 64n * MiB, maxMs: 15 * 60 * 1000 }),
   heap: Object.freeze({ baseMs: 256 * Number(MiB), bytesPerMs: 256n, maxMs: 2048 * Number(MiB) }),
   maxConcurrency: 4,
